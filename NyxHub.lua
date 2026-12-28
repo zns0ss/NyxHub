@@ -150,6 +150,10 @@ NYX_IS_G10 = game.PlaceId == 109422821989502
 -- Jogo 11: Exam Anomalies (ESP anomalias + auto run do RedEye). Global
 -- pelo mesmo motivo do G10 (teto de 200 locals no chunk principal).
 NYX_IS_G11 = game.PlaceId == 70697128737899
+-- Jogo 12: arena de luta (placeId 94217045453265): auto attack,
+-- auto dodge, auto block (parry) e hitbox expander no impacto.
+-- Global pelo mesmo motivo do G10/G11 (teto de 200 locals).
+NYX_IS_G12 = game.PlaceId == 94217045453265
 
 while not Camera do
 	task.wait(0.1)
@@ -301,6 +305,31 @@ local Config = {
 	},
 	G11Run = {
 		Enabled = false,
+	},
+	-- Jogo 12 (arena de luta): auto attack pelo ActionManager do jogo,
+	-- auto dodge/block no RegisterImpact (resolucao do cliente) e
+	-- hitbox expander trocando o CFrame do RequestHitboxOnImpact.
+	G12Attack = {
+		Enabled  = false,
+		Range    = 60,
+		Mode     = "Light",
+		Ultimate = true,
+		Face     = true,
+		Crit     = true,
+		Branch   = true,
+	},
+	G12Dodge = {
+		Enabled = false,
+		Window  = 0.35,
+	},
+	G12Block = {
+		Enabled = false,
+		Window  = 0.4,
+		Parry   = true,
+	},
+	G12Hit = {
+		Enabled = false,
+		Range   = 80,
 	},
 	-- nil = detecta sozinho pelo cutout/insets.
 	-- Se em outro aparelho continuar torto, fixe o valor.
@@ -8727,7 +8756,489 @@ end)()
 	end)
 end)()
 
+--══════════════════════════════════════════════════════════════════════
+-- JOGO 12 (placeId 94217045453265): arena de luta
+--   Ataque: ActionManager:TryQueueBasicAttack("Light"|"Heavy"|"Ultimate")
+--     dispara Request.QueueBasicAttack(uniqueId, arma, ataque) e o server
+--     confirma pelo mesmo evento. O ActionManager do jogo cuida do combo,
+--     confirmacao e troca de ataque.
+--   Defesa: quando um golpe vai te acertar o server manda
+--     Update.RegisterImpact(impactId, dados) e o teu ActionManager resolve
+--     no StepState seguinte (PreAnimation): IsParrying -> Parry,
+--     IsBlocking -> Block, IsDodging -> Dodge, senao GetHit. O resultado
+--     volta pelo Request.ResolveImpact. O auto dodge/block escuta esse
+--     evento e liga os flags + manda StartDodge/StartBlock antes da
+--     resolucao, entao o golpe cai como Dodge/Parry/Block.
+--   Hitbox: no impacto o server manda Request.RequestHitboxOnImpact pro
+--     cliente atacante e o cliente responde com (Root.CFrame, os.clock(),
+--     token). O server usa esse CFrame com o hitboxCFrame/hitboxSize do
+--     AttackInfo. O expander troca o CFrame por um posicionado no alvo
+--     (o token do server e mantido), entao o hitbox cai em cima dele
+--     em qualquer distancia/angulo.
+--   Auto-face: SetDesiredLookDirection reescrito pro alvo escolhido.
+--══════════════════════════════════════════════════════════════════════
+;(function()
+	if not NYX_IS_G12 then return end
+
+	local G12 = {
+		dead = false,
+		rem = {},
+		conns = {},
+		bound = false,
+		ctrl = nil,
+		handler = nil,
+		target = nil,
+		targets = {},
+		hitCf = nil,
+		hitCfById = {},
+		lookVec = nil,
+		cnt = { Dodge = 0, Parry = 0, Block = 0, GetHit = 0 },
+		lastRes = nil,
+		nAtk = 0,
+		nUlt = 0,
+		lastAtk = -10,
+		lastEquip = -10,
+		blockHeld = false,
+		blockUntil = 0,
+		blockPrevB = nil,
+		blockPrevP = nil,
+		dodgeHeld = false,
+		dodgeUntil = 0,
+		dodgePrev = nil,
+		status = "",
+	}
+	_G.__NyxG12 = G12
+
+	local function refreshRemotes()
+		local r = ReplicatedStorage:FindFirstChild("Remotes")
+		local pc = r and r:FindFirstChild("PlayerCharacter")
+		local req = pc and pc:FindFirstChild("Request")
+		local upd = pc and pc:FindFirstChild("Update")
+		if not (req and upd) then return end
+		G12.rem.hitbox       = req:FindFirstChild("RequestHitboxOnImpact")
+		G12.rem.look         = req:FindFirstChild("SetDesiredLookDirection")
+		G12.rem.resolve      = req:FindFirstChild("ResolveImpact")
+		G12.rem.startBlock   = req:FindFirstChild("StartBlock")
+		G12.rem.releaseBlock = req:FindFirstChild("ReleaseBlock")
+		G12.rem.startDodge   = req:FindFirstChild("StartDodge")
+		G12.rem.equip        = req:FindFirstChild("SetEquippedWeapon")
+		G12.rem.crit         = req:FindFirstChild("CriticalStrike")
+		G12.rem.hold         = req:FindFirstChild("HoldBasicAttack")
+		G12.rem.impact       = upd:FindFirstChild("RegisterImpact")
+	end
+
+	local function getHandler()
+		local h = G12.handler
+		if h then
+			local ok, root = pcall(function() return h.Root end)
+			if ok and root and root.Parent then return h end
+		end
+		local ok, ctrl = pcall(require, ReplicatedStorage.Controllers.CharacterController)
+		if not ok or type(ctrl) ~= "table" then return nil end
+		G12.ctrl = ctrl
+		local ok2, hh = pcall(function() return ctrl:GetLocalCharacterHandler() end)
+		if ok2 and type(hh) == "table" then
+			G12.handler = hh
+			return hh
+		end
+		return nil
+	end
+
+	local function myRootPart(h)
+		local ok, r = pcall(function() return h and h.Root end)
+		if ok and r and r.Parent then return r end
+		local ch = LocalPlayer.Character
+		if ch then return ch:FindFirstChild("HumanoidRootPart") end
+		return nil
+	end
+
+	local function collectTargets(h, myPos, range)
+		local list = {}
+		local seen = {}
+		local localModels = {}
+		if h then
+			if h.OriginalModel ~= nil then localModels[h.OriginalModel] = true end
+			if h.Model ~= nil then localModels[h.Model] = true end
+		end
+		if LocalPlayer.Character ~= nil then localModels[LocalPlayer.Character] = true end
+
+		local blocked = {}
+		for _, n in ipairs({ "TopPlayerStatues", "LobbyMap", "EmptySpawnerMap", "ClanStages" }) do
+			local f = Workspace:FindFirstChild(n)
+			if f then blocked[#blocked + 1] = f end
+		end
+		local function isBlocked(m)
+			for i = 1, #blocked do
+				if m == blocked[i] or m:IsDescendantOf(blocked[i]) then return true end
+			end
+			return false
+		end
+
+		local function consider(m)
+			if m == nil or seen[m] then return end
+			if localModels[m] then return end
+			if not m:IsA("Model") or m.Parent == nil then return end
+			if m.Name == "Player_Client" or m.Name == "RemoteCollider" or m.Name == "RootCollider" then return end
+			if isBlocked(m) then return end
+			local uid = m:GetAttribute("UserId")
+			if uid ~= nil then
+				if tonumber(uid) == LocalPlayer.UserId then return end
+				local pl = Players:GetPlayerByUserId(tonumber(uid))
+				if pl and LocalPlayer.Team ~= nil and pl.Team == LocalPlayer.Team then return end
+			end
+			local hum = m:FindFirstChildOfClass("Humanoid")
+			if not hum or hum.Health <= 0 then return end
+			if m:GetAttribute("IsUntargetable") == true then return end
+			local hp = m:GetAttribute("Health")
+			if type(hp) == "number" and hp <= 0 then return end
+			local root = m:FindFirstChild("HumanoidRootPart") or m.PrimaryPart
+			if not root then return end
+			local p = root.Position
+			local dx = p.X - myPos.X
+			local dy = p.Y - myPos.Y
+			local dz = p.Z - myPos.Z
+			local dist = math.sqrt(dx * dx + dy * dy + dz * dz)
+			if dist > range then return end
+			seen[m] = true
+			local ids = {}
+			local ucid = m:GetAttribute("UniqueCharacterId")
+			if ucid ~= nil then ids[#ids + 1] = tostring(ucid) end
+			ids[#ids + 1] = tostring(m.Name)
+			list[#list + 1] = { model = m, root = root, pos = p, dist = dist, hum = hum, ids = ids }
+		end
+
+		local okT, tagged = pcall(function()
+			return game:GetService("CollectionService"):GetTagged("CustomCharacter")
+		end)
+		if okT and type(tagged) == "table" then
+			for i = 1, #tagged do consider(tagged[i]) end
+		end
+		for _, pl in ipairs(Players:GetPlayers()) do
+			if pl ~= LocalPlayer and pl.Character then consider(pl.Character) end
+		end
+		for _, ch in ipairs(Workspace:GetChildren()) do
+			if ch:IsA("Model") then
+				consider(ch)
+			elseif ch:IsA("Folder") and not isBlocked(ch) then
+				for _, sub in ipairs(ch:GetChildren()) do
+					if sub:IsA("Model") then
+						consider(sub)
+					elseif sub:IsA("Folder") then
+						for _, s2 in ipairs(sub:GetChildren()) do
+							if s2:IsA("Model") then consider(s2) end
+						end
+					end
+				end
+			end
+		end
+		table.sort(list, function(a, b) return a.dist < b.dist end)
+		return list
+	end
+
+	local function currentHitboxCFrame(h)
+		local am = h and h.ActionManager
+		local ca = am and am.CurrentAction
+		local ai = ca and ca.AttackInfo
+		if type(ai) == "table" and type(ai.impacts) == "table" then
+			for i = 1, #ai.impacts do
+				local ii = ai.impacts[i] and ai.impacts[i].impactInfo
+				if ii and typeof(ii.hitboxCFrame) == "CFrame" then
+					return ii.hitboxCFrame
+				end
+			end
+		end
+		return CFrame.new(0, 0, -3.5)
+	end
+
+	local function getTLC()
+		if G12.tlc then return G12.tlc end
+		local ok, gm = pcall(require, ReplicatedStorage.GameManager)
+		if not ok or type(gm) ~= "table" then return nil end
+		local ok2, c = pcall(function() return gm:GetController("TargetLockController") end)
+		if ok2 and type(c) == "table" then
+			G12.tlc = c
+			return c
+		end
+		return nil
+	end
+	function G12.tryBranch(h, am, cfgA)
+		if cfgA.Branch == false or not G12.rem.hold then return end
+		local qp = am._queuedActionProperties
+		if type(qp) ~= "table" or qp.uniqueId == nil then return end
+		local okW, wh = pcall(function() return h:GetEquippedWeaponHandler() end)
+		local wi = okW and wh and wh.WeaponInfo
+		local ai = wi and wi.BasicAttackTypes and wi.BasicAttackTypes[qp.attackName]
+		local br = ai and ai.branch
+		local ht = br and tonumber(br.holdTime)
+		if not ht or ht <= 0 then return end
+		local uid = qp.uniqueId
+		task.delay(ht, function()
+			if G12.dead then return end
+			if G12.rem.hold then pcall(function() G12.rem.hold:FireServer(uid) end) end
+		end)
+	end
+	local function releaseBlock(h, now)
+		if not G12.blockHeld or now < G12.blockUntil then return end
+		G12.blockHeld = false
+		if h then
+			pcall(function()
+				h.IsBlocking = G12.blockPrevB
+				h.IsParrying = G12.blockPrevP
+			end)
+		end
+		if G12.rem.releaseBlock then
+			pcall(function() G12.rem.releaseBlock:FireServer() end)
+		end
+	end
+
+	local function forceBlock(h, now)
+		local win = math.clamp(tonumber(Config.G12Block.Window) or 0.4, 0.1, 1.5)
+		if not G12.blockHeld then
+			G12.blockPrevB = h.IsBlocking
+			G12.blockPrevP = h.IsParrying
+			G12.blockHeld = true
+			if G12.rem.startBlock then
+				pcall(function()
+					G12.rem.startBlock:FireServer({ startTime = now, blockStrength = 1 })
+				end)
+			end
+		end
+		h.IsBlocking = true
+		h.IsParrying = (Config.G12Block.Parry ~= false)
+		G12.blockUntil = now + win
+	end
+
+	local function forceDodge(h, now, data)
+		local win = math.clamp(tonumber(Config.G12Dodge.Window) or 0.35, 0.1, 1.5)
+		if not G12.dodgeHeld then
+			G12.dodgePrev = h.IsDodging
+			G12.dodgeHeld = true
+			local dir = Vector3.new(1, 0, 0)
+			local root = myRootPart(h)
+			local att = data and data.attackerCharacter
+			if att and root then
+				local ar = att:FindFirstChild("HumanoidRootPart")
+				if ar then
+					local dx = root.Position.X - ar.Position.X
+					local dz = root.Position.Z - ar.Position.Z
+					local mag = math.sqrt(dx * dx + dz * dz)
+					if mag > 0.05 then dir = Vector3.new(dx / mag, 0, dz / mag) end
+				end
+			elseif data and typeof(data.attackDirection) == "Vector3" then
+				local ad = data.attackDirection
+				dir = Vector3.new(-ad.Z, 0, ad.X)
+				if dir.Magnitude > 0.01 then
+					dir = dir.Unit
+				else
+					dir = Vector3.new(1, 0, 0)
+				end
+			end
+			local aid = tostring(500 + (math.floor(now * 100) % 400))
+			local am = h.ActionManager
+			if am and type(am._newActionId) == "function" then
+				local ok, id = pcall(function() return am:_newActionId() end)
+				if ok and id ~= nil then aid = id end
+			end
+			if G12.rem.startDodge then
+				pcall(function()
+					G12.rem.startDodge:FireServer({
+						startTime = now,
+						actionId = aid,
+						direction = dir,
+						isReverse = false,
+						dodgeStamina = 1,
+					})
+				end)
+			end
+		end
+		h.IsDodging = true
+		G12.dodgeUntil = now + win
+	end
+
+	local function onImpact(_, data)
+		local h = getHandler()
+		if not h or G12.dead then return end
+		local now = os.clock()
+		if Config.G12Block and Config.G12Block.Enabled == true then
+			forceBlock(h, now)
+		end
+		if Config.G12Dodge and Config.G12Dodge.Enabled == true then
+			forceDodge(h, now, data)
+		end
+	end
+
+	function G12.ensure()
+		if G12.dead then return end
+		refreshRemotes()
+		if not G12.bound and G12.rem.impact ~= nil then
+			G12.bound = true
+			local c = G12.rem.impact.OnClientEvent:Connect(function(impactId, data)
+				pcall(onImpact, impactId, data)
+			end)
+			G12.conns[#G12.conns + 1] = c
+		end
+		pcall(getHandler)
+	end
+
+	function G12.shutdown()
+		G12.dead = true
+		for i = 1, #G12.conns do
+			pcall(function() G12.conns[i]:Disconnect() end)
+		end
+		G12.conns = {}
+		local h = G12.handler
+		if h then
+			if G12.blockHeld then
+				pcall(function()
+					h.IsBlocking = G12.blockPrevB
+					h.IsParrying = G12.blockPrevP
+				end)
+				if G12.rem.releaseBlock then
+					pcall(function() G12.rem.releaseBlock:FireServer() end)
+				end
+			end
+			if G12.dodgeHeld then
+				pcall(function() h.IsDodging = G12.dodgePrev end)
+			end
+		end
+		G12.blockHeld = false
+		G12.dodgeHeld = false
+		G12.hitCf = nil
+		G12.lookVec = nil
+		G12.hitCfById = {}
+	end
+
+	task.spawn(function()
+		while not G12.dead do
+			local ok, err = pcall(function()
+				G12.ensure()
+				local now = os.clock()
+				local h = getHandler()
+
+				if h then
+					releaseBlock(h, now)
+					if G12.dodgeHeld and now >= G12.dodgeUntil then
+						G12.dodgeHeld = false
+						pcall(function() h.IsDodging = G12.dodgePrev end)
+					end
+				end
+
+				local cfgA = Config.G12Attack or {}
+				local cfgH = Config.G12Hit or {}
+				local atkRange = math.clamp(tonumber(cfgA.Range) or 60, 5, 500)
+				local hitRange = math.clamp(tonumber(cfgH.Range) or 80, 5, 500)
+
+				G12.target = nil
+				G12.lookVec = nil
+				G12.hitCf = nil
+				G12.hitCfById = {}
+
+				local root = h and myRootPart(h)
+				local myPos = root and root.Position
+				local atkTarget, hbTarget = nil, nil
+
+				if h and myPos then
+					local list = collectTargets(h, myPos, 10000)
+					G12.targets = list
+					for _, ent in ipairs(list) do
+						if atkTarget == nil and ent.dist <= atkRange then atkTarget = ent end
+						if hbTarget == nil and ent.dist <= hitRange then hbTarget = ent end
+					end
+
+					if cfgH.Enabled == true then
+						local hc = currentHitboxCFrame(h)
+						local inv = hc:Inverse()
+						for _, ent in ipairs(list) do
+							local cf = CFrame.new(ent.pos) * inv
+							ent.cf = cf
+							for i = 1, #ent.ids do
+								G12.hitCfById[ent.ids[i]] = cf
+							end
+						end
+						local pick = atkTarget or hbTarget
+						G12.hitCf = pick and pick.cf or nil
+					end
+
+					local aimT = atkTarget or hbTarget
+					if aimT and cfgA.Face ~= false then
+						local dx = aimT.pos.X - myPos.X
+						local dz = aimT.pos.Z - myPos.Z
+						local mag = math.sqrt(dx * dx + dz * dz)
+						if mag > 0.01 then
+							G12.lookVec = Vector3.new(dx / mag, 0, dz / mag)
+							if h.DesiredLookDirection ~= nil then
+								h.DesiredLookDirection = G12.lookVec
+								h.DesiredLookResponsiveness = 80
+							end
+						end
+					end
+
+					if cfgA.Enabled == true and atkTarget then
+						G12.target = atkTarget
+						if not h.EquippedWeapon then
+							if now - G12.lastEquip >= 1 then
+								G12.lastEquip = now
+								if G12.rem.equip then
+									pcall(function() G12.rem.equip:FireServer(true) end)
+								end
+							end
+						else
+							local am = h.ActionManager
+							if am and type(am.TryQueueBasicAttack) == "function" then
+								local didUlt = false
+								if cfgA.Crit ~= false then
+									local tlc = getTLC()
+									local ct = tlc and tlc.CriticalStrikeTarget
+									if ct and G12.rem.crit then
+										pcall(function() G12.rem.crit:FireServer(ct.Parent) end)
+										G12.nCrit = (G12.nCrit or 0) + 1
+										didUlt = true
+									end
+								end
+								if cfgA.Ultimate ~= false then
+									local om = h.OriginalModel
+									local energy = om and om:GetAttribute("UltimateEnergy") or 0
+									if energy >= 100 then
+										local okU, qU = pcall(am.TryQueueBasicAttack, am, "Ultimate")
+										if okU and qU then
+											didUlt = true
+											G12.nUlt = G12.nUlt + 1
+										end
+									end
+								end
+								if not didUlt then
+									local mode = cfgA.Mode
+									if mode ~= "Heavy" and mode ~= "Light" then mode = "Light" end
+									local okQ, q = pcall(am.TryQueueBasicAttack, am, mode)
+									if okQ and q then
+										G12.nAtk = G12.nAtk + 1
+										G12.lastAtk = now
+										pcall(G12.tryBranch, h, am, cfgA)
+									end
+								end
+							end
+						end
+					end
+				else
+					G12.targets = {}
+				end
+			end)
+			if not ok then
+				G12.status = "erro: " .. tostring(err)
+			else
+				G12.status = ""
+			end
+			task.wait(0.04)
+		end
+	end)
+end)()
+
+
 local function onFrame()
+	if NYX_IS_G12 then
+		-- jogo 12: a logica roda no tick do _G.__NyxG12; sem aim/ESP generico
+		return
+	end
 	if NYX_IS_G10 then
 		-- jogo 10: ESP de players + trajetória desenhada pelo G10.onFrame
 		pcall(detectDrawOffset)
@@ -8839,12 +9350,53 @@ if IS_G6 then pcall(G6.ensure) end
 if IS_G7 then pcall(G7.ensure); if Config.AutoMake.Enabled then pcall(G7.start) end end
 if IS_G8 then pcall(G8.boot) end
 if IS_G9 then pcall(G9.boot) end
+if IS_G12 then pcall(function()
+	local g = rawget(_G, "__NyxG12")
+	if g and g.ensure then g.ensure() end
+end) end
 local hookedOk = false
 if not IS_G7 and not NYX_IS_G10 and not NYX_IS_G11 and hookmetamethod and getnamecallmethod and ((IS_G2 and Workspace.Spherecast) or Workspace.Raycast or IS_G9) then
 	pcall(function()
 		local oldName
 		oldName = hookmetamethod(game, "__namecall", function(self, ...)
 			local method = getnamecallmethod()
+			if IS_G12 then
+				-- Jogo 12: hitbox expander (CFrame do RequestHitboxOnImpact),
+				-- auto-face (SetDesiredLookDirection) e contador do ResolveImpact.
+				-- Sem chamada de metodo em Instance/Vector3 aqui dentro.
+				if method == "FireServer" then
+					local g12 = rawget(_G, "__NyxG12")
+					if g12 then
+						local rem = g12.rem
+						if self == rem.hitbox then
+							local a1, a2, a3 = ...
+							local cf = (a3 ~= nil and g12.hitCfById[a3]) or g12.hitCf
+							if cf ~= nil then
+								return oldName(self, cf, a2, a3)
+							end
+							return oldName(self, a1, a2, a3)
+						elseif self == rem.look then
+							local a1, a2 = ...
+							local lv = g12.lookVec
+							if lv ~= nil then
+								return oldName(self, lv, a2)
+							end
+							return oldName(self, a1, a2)
+						elseif self == rem.resolve then
+							local a1, a2, a3, a4 = ...
+							if type(a2) == "string" then
+								local c = g12.cnt
+								local n = c[a2]
+								if n ~= nil then c[a2] = n + 1 end
+								g12.lastRes = a2
+							end
+							return oldName(self, a1, a2, a3, a4)
+						end
+					end
+				end
+				return oldName(self, ...)
+			end
+
 			if IS_G8 then
 				-- Combat(method, payload): M1 guarda Punch/Swing pro fallback
 				-- do M1Hit; M1Hit ganha os alvos válidos da kill aura.
@@ -9450,6 +10002,10 @@ local function closeUI()
 	if NYX_IS_G11 then
 		local g11 = rawget(_G, "__NyxG11")
 		if g11 and g11.shutdown then pcall(g11.shutdown) end
+	end
+	if NYX_IS_G12 then
+		local g12 = rawget(_G, "__NyxG12")
+		if g12 and g12.shutdown then pcall(g12.shutdown) end
 	end
 	if g3FireBtnConn then pcall(function() g3FireBtnConn:Disconnect() end) end
 	if g3MouseConn then pcall(function() g3MouseConn:Disconnect() end) end
@@ -10233,7 +10789,7 @@ end)
 -- os ~200 locals do chunk principal; no G7 (Make Anything), G8 (luta +
 -- craft) e G9 (adagas) não cria nada.
 ;(function()
-if IS_G7 or IS_G8 or IS_G9 or NYX_IS_G10 or NYX_IS_G11 then return end
+if IS_G7 or IS_G8 or IS_G9 or NYX_IS_G10 or NYX_IS_G11 or NYX_IS_G12 then return end
 
 local PageAimbot = newTab("Aimbot", "Aimbot")
 local PageESP    = newTab("ESP", "ESP")
@@ -11458,6 +12014,167 @@ end)()
 		Config.G11Run.Enabled = v
 	end)
 end)()
+
+-- Jogo 12 (arena de luta): aba Luta — auto attack, auto dodge, auto block
+-- (parry), hitbox expander e status.
+;(function()
+	if not NYX_IS_G12 then return end
+
+	local PageLuta = newTab("Luta", "Luta")
+
+	local function hint(text, h)
+		return new("TextLabel", {
+			Parent           = PageLuta,
+			BackgroundTransparency = 1,
+			Size             = UDim2.new(1, 0, 0, h or 40),
+			Text             = text,
+			Font             = FONT,
+			TextSize         = 11,
+			TextColor3       = T.muted,
+			TextXAlignment   = Enum.TextXAlignment.Left,
+			TextYAlignment   = Enum.TextYAlignment.Top,
+			TextWrapped      = true,
+			LayoutOrder      = nextOrder(PageLuta),
+		})
+	end
+
+	section(PageLuta, "Auto attack")
+
+	toggle(PageLuta, "Auto attack (extremamente OP)", Config.G12Attack.Enabled == true, function(v)
+		Config.G12Attack.Enabled = v
+	end)
+
+	slider(PageLuta, "Alcance do alvo", 5, 500, 5, math.clamp(tonumber(Config.G12Attack.Range) or 60, 5, 500), " st", function(v)
+		Config.G12Attack.Range = v
+	end)
+
+	dropdown(PageLuta, "Tipo de ataque", { "Light", "Heavy" }, (Config.G12Attack.Mode == "Heavy") and "Heavy" or "Light", function(v)
+		Config.G12Attack.Mode = v
+	end)
+
+	toggle(PageLuta, "Usar ultimate quando pronto", Config.G12Attack.Ultimate ~= false, function(v)
+		Config.G12Attack.Ultimate = v
+	end)
+
+	toggle(PageLuta, "Auto-face (olhar pro alvo)", Config.G12Attack.Face ~= false, function(v)
+		Config.G12Attack.Face = v
+	end)
+
+	toggle(PageLuta, "Critical strike automatico", Config.G12Attack.Crit ~= false, function(v)
+		Config.G12Attack.Crit = v
+	end)
+	toggle(PageLuta, "Usar branch (segurar ataque)", Config.G12Attack.Branch ~= false, function(v)
+		Config.G12Attack.Branch = v
+	end)
+	new("TextLabel", {
+		Parent           = PageLuta,
+		BackgroundTransparency = 1,
+		Size             = UDim2.new(1, 0, 0, 16),
+		Text             = "crit: dispara CriticalStrike quando o jogo oferece | branch: HoldBasicAttack no timing",
+		Font             = FONT,
+		TextSize         = 11,
+		TextColor3       = T.muted,
+		TextXAlignment   = Enum.TextXAlignment.Left,
+		LayoutOrder      = nextOrder(PageLuta),
+	})
+	hint("Ataca sozinho com o ActionManager do jogo (Leve ou Pesado; ultimate quando o medidor enche). O combo, a confirmacao do server e a animacao sao os do proprio jogo — so chama TryQueueBasicAttack no tick. Funciona com o hitbox expander ligado.", 56)
+
+	section(PageLuta, "Auto dodge")
+
+	toggle(PageLuta, "Auto dodge (todo impacto vira Dodge)", Config.G12Dodge.Enabled == true, function(v)
+		Config.G12Dodge.Enabled = v
+		if not v then
+			local g = rawget(_G, "__NyxG12")
+			if g and g.dodgeHeld and g.handler then
+				pcall(function() g.handler.IsDodging = g.dodgePrev end)
+				g.dodgeHeld = false
+			end
+		end
+	end)
+
+	slider(PageLuta, "Janela do dodge", 0.15, 1.0, 0.05, math.clamp(tonumber(Config.G12Dodge.Window) or 0.35, 0.15, 1.0), " s", function(v)
+		Config.G12Dodge.Window = v
+	end)
+
+	hint("Escuta o Update.RegisterImpact (o aviso de golpe que o server manda pro teu cliente) e liga IsDodging + manda Request.StartDodge antes da resolucao do proprio jogo — o golpe cai como Dodge (se o ataque nao for undodgeable).", 48)
+
+	section(PageLuta, "Auto block (parry)")
+
+	toggle(PageLuta, "Auto block (parry automatico)", Config.G12Block.Enabled == true, function(v)
+		Config.G12Block.Enabled = v
+		if not v then
+			local g = rawget(_G, "__NyxG12")
+			if g and g.blockHeld and g.handler then
+				pcall(function()
+					g.handler.IsBlocking = g.blockPrevB
+					g.handler.IsParrying = g.blockPrevP
+				end)
+				if g.rem and g.rem.releaseBlock then pcall(function() g.rem.releaseBlock:FireServer() end) end
+				g.blockHeld = false
+			end
+		end
+	end)
+
+	toggle(PageLuta, "Parry junto do block (IsParrying)", Config.G12Block.Parry ~= false, function(v)
+		Config.G12Block.Parry = v
+	end)
+
+	slider(PageLuta, "Janela do block", 0.15, 1.0, 0.05, math.clamp(tonumber(Config.G12Block.Window) or 0.4, 0.15, 1.0), " s", function(v)
+		Config.G12Block.Window = v
+	end)
+
+	hint("No mesmo aviso de golpe liga IsBlocking/IsParrying e manda StartBlock (blockStrength 1) antes da resolucao: Parry se o golpe permitir parry, Block se for unparryable mas blockable. Solta sozinho (ReleaseBlock) depois da janela.", 52)
+
+	section(PageLuta, "Hitbox expander")
+
+	toggle(PageLuta, "Hitbox expander (no impacto)", Config.G12Hit.Enabled == true, function(v)
+		Config.G12Hit.Enabled = v
+		if not v then
+			local g = rawget(_G, "__NyxG12")
+			if g then
+				g.hitCf = nil
+				g.hitCfById = {}
+			end
+		end
+	end)
+
+	slider(PageLuta, "Alcance do hitbox", 5, 500, 5, math.clamp(tonumber(Config.G12Hit.Range) or 80, 5, 500), " st", function(v)
+		Config.G12Hit.Range = v
+	end)
+
+	hint("No RequestHitboxOnImpact (a resposta de CFrame que o server pede no impacto) troca o CFrame por um que poe o hitboxCFrame do teu ataque em cima do alvo, mantendo o token do server. O hitbox acerta em qualquer distancia/angulo, mesmo em ataque manual; o auto attack escolhe o alvo mais perto dentro do alcance.", 56)
+
+	local status = new("TextLabel", {
+		Parent           = PageLuta,
+		BackgroundTransparency = 1,
+		Size             = UDim2.new(1, 0, 0, 32),
+		Text             = "",
+		Font             = FONT,
+		TextSize         = 11,
+		TextColor3       = T.muted,
+		TextXAlignment   = Enum.TextXAlignment.Left,
+		TextYAlignment   = Enum.TextYAlignment.Top,
+		TextWrapped      = true,
+		LayoutOrder      = nextOrder(PageLuta),
+	})
+	task.spawn(function()
+		while status.Parent do
+			local g = rawget(_G, "__NyxG12")
+			local txt = ""
+			if g then
+				local c = g.cnt or {}
+				local t = g.target
+				local tn = (t and t.model) and t.model.Name or "-"
+				txt = string.format("alvo %s | atk %d | crit %d | parry %d | block %d | dodge %d | hit %d",
+					tostring(tn), g.nAtk or 0, g.nCrit or 0, c.Parry or 0, c.Block or 0, c.Dodge or 0, c.GetHit or 0)
+				if g.status and g.status ~= "" then txt = txt .. " | " .. g.status end
+			end
+			if status.Text ~= txt then status.Text = txt end
+			task.wait(0.25)
+		end
+	end)
+end)()
+
 
 -- ESP sempre no hub: nos jogos com UI propria (G7/G8/G9) a aba ESP e
 -- criada aqui (depois das abas do jogo, antes de Config).
