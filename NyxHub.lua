@@ -9461,6 +9461,7 @@ end)()
 		human = setmetatable({}, { __mode = "k" }),
 		score = setmetatable({}, { __mode = "k" }),
 		hist = setmetatable({}, { __mode = "k" }),
+		track = setmetatable({}, { __mode = "k" }),
 		esp = {},
 		conns = {},
 		bound = false,
@@ -9695,22 +9696,21 @@ end)()
 		while #list > 1 and (now - list[1].t) > 1.0 do table.remove(list, 1) end
 		if #list < 2 then return end
 		local function dot(a, b) return a.X * b.X + a.Y * b.Y + a.Z * b.Z end
-		local hitRot, hitPos, hitHRot, hitHPos, hitSz, hitMesh, hitHand, hitFace = false, false, false, false, false, false, false, false
+		local hitRot, hitPos, hitHRot, hitHPos, hitSz, hitMesh, hitFace = false, false, false, false, false, false, false
 		for i = 1, #list - 1 do
 			local o = list[i]
 			if now - o.t >= 0.18 then
-				if 1 - dot(sample.tlook, o.tlook) > 0.05 then hitRot = true end
-				if dist3(sample.tpos, o.tpos) > 0.12 then hitPos = true end
-				if 1 - dot(sample.hlook, o.hlook) > 0.07 then hitHRot = true end
-				if dist3(sample.hpos, o.hpos) > 0.15 then hitHPos = true end
+				-- limiares altos: idle normal mexe cabeca/maos/balanco; so pega
+				-- movimento impossivel pra idle (Spinner, girar tronco, pulo grande)
+				if 1 - dot(sample.tlook, o.tlook) > 0.30 then hitRot = true end
+				if dist3(sample.tpos, o.tpos) > 0.35 then hitPos = true end
+				if 1 - dot(sample.hlook, o.hlook) > 0.50 then hitHRot = true end
+				if dist3(sample.hpos, o.hpos) > 0.50 then hitHPos = true end
 				local dh = dist3(sample.hsz, o.hsz)
 				if dh > 0.08 * math.max(o.hsz.X, o.hsz.Y, o.hsz.Z, 0.01) then hitSz = true end
 				if sample.msz and o.msz then
 					local dm = dist3(sample.msz, o.msz)
 					if dm > 0.06 * math.max(o.msz.X, o.msz.Y, o.msz.Z, 0.01) then hitMesh = true end
-				end
-				if sample.hand and o.hand then
-					if 1 - dot(sample.hand, o.hand) > 0.08 then hitHand = true end
 				end
 				if sample.face and o.face and sample.face ~= o.face then hitFace = true end
 			end
@@ -9721,7 +9721,6 @@ end)()
 		if hitHPos then addSig(inf, "mov:cabeca-pos") end
 		if hitSz then addSig(inf, "mov:escala") end
 		if hitMesh then addSig(inf, "mov:mesh") end
-		if hitHand then addSig(inf, "mov:mao") end
 		if hitFace then addSig(inf, "mov:rosto") end
 	end
 
@@ -9836,6 +9835,19 @@ end)()
 				local loLeg = body:FindFirstChild(side .. "LowerLeg")
 				if upLeg and loLeg and upLeg:IsA("BasePart") and loLeg:IsA("BasePart") then
 					if upLeg.CFrame.LookVector:Dot(loLeg.CFrame.LookVector) < -0.5 then addSig(inf, "pose:joelho") end
+				end
+			end
+			-- proporcao cabeca/tronco e braco/tronco (funciona sem maioria, cabine de 2)
+			-- rig normal: Head 2x1x1, UpperTorso 2x1.6x1, UpperArm 1x1.17x1
+			local hsz, tsz = head.Size, tors2.Size
+			if tsz.X > 0 then
+				local rx = hsz.X / tsz.X
+				if rx > 1.3 or rx < 0.7 then addSig(inf, "size:cabeca") end
+			end
+			if tsz.Y > 0 then
+				for _, side in ipairs({ "Left", "Right" }) do
+					local ua = body:FindFirstChild(side .. "UpperArm")
+					if ua and ua:IsA("BasePart") and ua.Size.Y / tsz.Y > 1.0 then addSig(inf, "size:braco") end
 				end
 			end
 		end
@@ -10075,6 +10087,9 @@ end)()
 			end
 			inf.anom = anom
 			inf.confirmed = confirmed
+			if inf.sig then
+				G13.track[m] = { sig = inf.sig, t = now, score = G13.score[m] or 0 }
+			end
 		end
 		return infos, cab
 	end
@@ -10101,6 +10116,7 @@ end)()
 		G13.human = setmetatable({}, { __mode = "k" })
 		G13.score = setmetatable({}, { __mode = "k" })
 		G13.hist = setmetatable({}, { __mode = "k" })
+		G13.track = setmetatable({}, { __mode = "k" })
 		G13.stats = nil
 		G13.scan.fail = 0
 		G13.scan.supported = false
@@ -10425,7 +10441,8 @@ end)()
 	local function dumpInfo(info)
 		local out = {}
 		local m = info.model
-		out[#out + 1] = string.format("--- %s | sig=%s | anom=%s | body=%s", tostring(m.Name), tostring(info.sig), tostring(info.anom), info.body ~= m and tostring(info.body.Name) or "self")
+		local tr = G13.track[m]
+		out[#out + 1] = string.format("--- %s | sig=%s | anom=%s | score=%s | lastSig=%s (dt=%.1fs) | body=%s", tostring(m.Name), tostring(info.sig), tostring(info.anom), tostring(G13.score[m]), tostring(tr and tr.sig or "nil"), tr and (os.clock() - tr.t) or -1, info.body ~= m and tostring(info.body.Name) or "self")
 		local okA, attrs = pcall(function() return m:GetAttributes() end)
 		if okA and type(attrs) == "table" then
 			for k, v in pairs(attrs) do out[#out + 1] = "  attr " .. tostring(k) .. "=" .. tostring(v) end
@@ -10436,13 +10453,28 @@ end)()
 				if d:IsA("BasePart") then
 					local s = d.Size
 					local c = d.Color
-					out[#out + 1] = string.format("  part %s (%s) size=%.2f,%.2f,%.2f tr=%.2f mat=%s col=%.2f,%.2f,%.2f pos=%.1f,%.1f,%.1f", tostring(d.Name), tostring(d.ClassName), s.X, s.Y, s.Z, d.Transparency or 0, tostring(d.Material), c.R, c.G, c.B, d.Position.X, d.Position.Y, d.Position.Z)
+					local extra = ""
+					if d.Name == "Head" or d.Name == "UpperTorso" or d.Name == "LowerTorso" then
+						local cf_ = d.CFrame
+						if cf_ then
+							local l, r, u = cf_.LookVector, cf_.RightVector, cf_.UpVector
+							extra = string.format(" look=%.2f,%.2f,%.2f right=%.2f,%.2f,%.2f up=%.2f,%.2f,%.2f", l.X, l.Y, l.Z, r.X, r.Y, r.Z, u.X, u.Y, u.Z)
+						end
+					end
+					out[#out + 1] = string.format("  part %s (%s) size=%.2f,%.2f,%.2f tr=%.2f mat=%s col=%.2f,%.2f,%.2f pos=%.1f,%.1f,%.1f%s", tostring(d.Name), tostring(d.ClassName), s.X, s.Y, s.Z, d.Transparency or 0, tostring(d.Material), c.R, c.G, c.B, d.Position.X, d.Position.Y, d.Position.Z, extra)
 				elseif d:IsA("Decal") then
 					out[#out + 1] = string.format("  decal %s tex=%s tr=%.2f", tostring(d.Name), tostring(d.Texture), d.Transparency or 0)
 				elseif d:IsA("Accessory") then
 					out[#out + 1] = "  accessory " .. tostring(d.Name)
 				elseif d:IsA("Model") then
-					out[#out + 1] = "  model " .. tostring(d.Name)
+					local kids = {}
+					for _, kc in ipairs(d:GetChildren()) do
+						local c = kc.ClassName
+						if c ~= "Part" and c ~= "MeshPart" and c ~= "Accessory" and c ~= "Model" then
+							kids[#kids + 1] = c .. ":" .. tostring(kc.Name)
+						end
+					end
+					out[#out + 1] = "  model " .. tostring(d.Name) .. (#kids > 0 and (" kids=" .. table.concat(kids, ",")) or "")
 				end
 			end
 		end
@@ -10478,6 +10510,7 @@ end)()
 		G13.human = setmetatable({}, { __mode = "k" })
 		G13.score = setmetatable({}, { __mode = "k" })
 		G13.hist = setmetatable({}, { __mode = "k" })
+		G13.track = setmetatable({}, { __mode = "k" })
 	end
 
 	task.spawn(function()
