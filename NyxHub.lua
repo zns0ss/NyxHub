@@ -10116,10 +10116,7 @@ end)()
 		end
 		if not target then return end
 		local charges = (tonumber(PLAYER:GetAttribute("ScannerCharges")) or 0) + (tonumber(PLAYER:GetAttribute("ScansOwned")) or 0)
-		if charges <= 0 then
-			if G13.scan.triedZero then return end
-			G13.scan.triedZero = true
-		end
+		if charges <= 0 then return end
 		local aim = pickAim(target)
 		if not aim then return end
 		local hold = rem:FindFirstChild("HoldItem")
@@ -10170,7 +10167,8 @@ end)()
 		end
 		local infos, cab = evaluate()
 		local auto = Config.G13Anom.AutoScan ~= false
-		local scanPrimary = auto and (not G13.scan.unsupported) and canScanNow()
+		local charges = (tonumber(PLAYER:GetAttribute("ScannerCharges")) or 0) + (tonumber(PLAYER:GetAttribute("ScansOwned")) or 0)
+		local scanPrimary = auto and (not G13.scan.unsupported) and canScanNow() and (charges > 0 or G13.scan.supported)
 		local keep = {}
 		local n = 0
 		for _, info in ipairs(infos) do
