@@ -341,6 +341,7 @@ local Config = {
 		Face     = true,
 		Crit     = true,
 		Branch   = true,
+		FreeMove = true,
 	},
 	G12Dodge = {
 		Enabled = false,
@@ -8878,6 +8879,10 @@ end)()
 		dodgeHeld = false,
 		dodgeUntil = 0,
 		dodgePrev = nil,
+		wrappedAM = nil,
+		wrappedOrig = nil,
+		jumpCa = nil,
+		jumpCaPrev = nil,
 		status = "",
 	}
 	_G.__NyxG12 = G12
@@ -8923,6 +8928,43 @@ end)()
 		local ch = LocalPlayer.Character
 		if ch then return ch:FindFirstChild("HumanoidRootPart") end
 		return nil
+	end
+
+	-- Auto attack sem travar o personagem: o ActionManager do jogo cancela
+	-- o ataque quando DesiredMoveDirection > 0 e o BasicAttack zera o
+	-- WalkSpeed (MovementProperties Static). Envolvemos o StepState do
+	-- ActionManager na instancia local: durante o StepState a direcao fica
+	-- zerada (nao cancela o ataque) e depois volta pro PhysicsComponent
+	-- andar; o MovementProperties do BasicAttack e limpo pra usar o
+	-- movimento default (andar/pular/strafe). So vale com o auto attack ON.
+	local function wrapAM(h)
+		local am = h and h.ActionManager
+		if not am or G12.wrappedAM == am then return end
+		local orig = am.StepState
+		if type(orig) ~= "function" then return end
+		G12.wrappedAM = am
+		G12.wrappedOrig = orig
+		local function step(self, ...)
+			local hh = self.CharacterHandler
+			local cfg = Config.G12Attack or {}
+			local free = cfg.Enabled == true and cfg.FreeMove ~= false
+			local saved = nil
+			if free and hh then
+				saved = hh.DesiredMoveDirection
+				hh.DesiredMoveDirection = Vector3.new(0, 0, 0)
+			end
+			local ok, ret = pcall(orig, self, ...)
+			if free and hh then
+				hh.DesiredMoveDirection = saved
+				local ca = self.CurrentAction
+				if ca and ca.ActionType == "BasicAttack" then
+					ca.MovementProperties = nil
+				end
+			end
+			if not ok then error(ret) end
+			return ret
+		end
+		am.StepState = step
 	end
 
 	local function collectTargets(h, myPos, range)
@@ -9159,6 +9201,15 @@ end)()
 			pcall(function() G12.conns[i]:Disconnect() end)
 		end
 		G12.conns = {}
+		if G12.jumpCa then
+			pcall(function() G12.jumpCa.CanCancel = G12.jumpCaPrev end)
+		end
+		G12.jumpCa = nil
+		if G12.wrappedAM and G12.wrappedOrig then
+			pcall(function() G12.wrappedAM.StepState = G12.wrappedOrig end)
+		end
+		G12.wrappedAM = nil
+		G12.wrappedOrig = nil
 		local h = G12.handler
 		if h then
 			if G12.blockHeld then
@@ -9189,6 +9240,7 @@ end)()
 				local h = getHandler()
 
 				if h then
+					pcall(wrapAM, h)
 					releaseBlock(h, now)
 					if G12.dodgeHeld and now >= G12.dodgeUntil then
 						G12.dodgeHeld = false
@@ -9248,45 +9300,64 @@ end)()
 
 					if cfgA.Enabled == true and atkTarget then
 						G12.target = atkTarget
-						if not h.EquippedWeapon then
-							if now - G12.lastEquip >= 1 then
-								G12.lastEquip = now
-								if G12.rem.equip then
-									pcall(function() G12.rem.equip:FireServer(true) end)
+						local am = h.ActionManager
+						local ca = am and am.CurrentAction
+						local jumpWant = (h._desiredQueuedAction == "Jump") or (am and am._queuedActionType == "Jump")
+						if jumpWant then
+							if ca and ca.ActionType == "BasicAttack" then
+								if G12.jumpCa ~= ca then
+									G12.jumpCa = ca
+									G12.jumpCaPrev = ca.CanCancel
 								end
+								ca.CanCancel = true
 							end
-						else
-							local am = h.ActionManager
-							if am and type(am.TryQueueBasicAttack) == "function" then
-								local didUlt = false
-								if cfgA.Crit ~= false then
-									local tlc = getTLC()
-									local ct = tlc and tlc.CriticalStrikeTarget
-									if ct and G12.rem.crit then
-										pcall(function() G12.rem.crit:FireServer(ct.Parent) end)
-										G12.nCrit = (G12.nCrit or 0) + 1
-										didUlt = true
+						elseif G12.jumpCa then
+							if ca == G12.jumpCa then
+								pcall(function() G12.jumpCa.CanCancel = G12.jumpCaPrev end)
+							end
+							G12.jumpCa = nil
+						end
+						if not jumpWant then
+							if not h.EquippedWeapon then
+								if now - G12.lastEquip >= 1 then
+									G12.lastEquip = now
+									if G12.rem.equip then
+										pcall(function() G12.rem.equip:FireServer(true) end)
 									end
 								end
-								if cfgA.Ultimate ~= false then
-									local om = h.OriginalModel
-									local energy = om and om:GetAttribute("UltimateEnergy") or 0
-									if energy >= 100 then
-										local okU, qU = pcall(am.TryQueueBasicAttack, am, "Ultimate")
-										if okU and qU then
+							else
+								local am = h.ActionManager
+								if am and type(am.TryQueueBasicAttack) == "function" then
+									local didUlt = false
+									if cfgA.Crit ~= false then
+										local tlc = getTLC()
+										local ct = tlc and tlc.CriticalStrikeTarget
+										if ct and G12.rem.crit then
+											pcall(function() G12.rem.crit:FireServer(ct.Parent) end)
+											G12.nCrit = (G12.nCrit or 0) + 1
 											didUlt = true
-											G12.nUlt = G12.nUlt + 1
 										end
 									end
-								end
-								if not didUlt then
-									local mode = cfgA.Mode
-									if mode ~= "Heavy" and mode ~= "Light" then mode = "Light" end
-									local okQ, q = pcall(am.TryQueueBasicAttack, am, mode)
-									if okQ and q then
-										G12.nAtk = G12.nAtk + 1
-										G12.lastAtk = now
-										pcall(G12.tryBranch, h, am, cfgA)
+									if cfgA.Ultimate ~= false then
+										local om = h.OriginalModel
+										local energy = om and om:GetAttribute("UltimateEnergy") or 0
+										if energy >= 100 then
+											local okU, qU = pcall(am.TryQueueBasicAttack, am, "Ultimate")
+											if okU and qU then
+												didUlt = true
+												G12.nUlt = G12.nUlt + 1
+											end
+										end
+									end
+									if not didUlt then
+										local mode = cfgA.Mode
+										if mode ~= "Heavy" and mode ~= "Light" then mode = "Light" end
+										local okQ, q = pcall(am.TryQueueBasicAttack, am, mode)
+										if okQ and q then
+											G12.nAtk = G12.nAtk + 1
+											G12.lastAtk = now
+											pcall(G12.tryBranch, h, am, cfgA)
+										end
 									end
 								end
 							end
@@ -12131,6 +12202,10 @@ end)()
 
 	toggle(PageLuta, "Auto-face (olhar pro alvo)", Config.G12Attack.Face ~= false, function(v)
 		Config.G12Attack.Face = v
+	end)
+
+	toggle(PageLuta, "Mover/pular livremente com auto attack", Config.G12Attack.FreeMove ~= false, function(v)
+		Config.G12Attack.FreeMove = v
 	end)
 
 	toggle(PageLuta, "Critical strike automatico", Config.G12Attack.Crit ~= false, function(v)
