@@ -153,7 +153,31 @@ NYX_IS_G11 = game.PlaceId == 70697128737899
 -- Jogo 12: arena de luta (placeId 94217045453265): auto attack,
 -- auto dodge, auto block (parry) e hitbox expander no impacto.
 -- Global pelo mesmo motivo do G10/G11 (teto de 200 locals).
-NYX_IS_G12 = game.PlaceId == 94217045453265
+NYX_IS_G12 = (function()
+	local function is(p)
+		if p == nil then return false end
+		return p == 94217045453265
+			or p == 100484168444874
+			or p == 105077286193224
+			or p == 73442784861528
+			or p == 107083982238164
+			or p == 130103732127370
+			or p == 120123860970032
+			or p == 93870717579227
+			or p == 96198252780526
+			or p == 139595120953321
+			or p == 106933483045037
+			or p == 95525081771765
+			or p == 117846642189388
+			or p == 104769550584081
+			or p == 115962734269385
+			or p == 129414237730485
+	end
+	if is(game.PlaceId) then return true end
+	-- mesma universo (GameId): cobre lobby, duelo reservado, event hub e matchmaking
+	local gid = game.GameId
+	return gid == 9051406594 or gid == 7169816995 or gid == 9687615739
+end)()
 
 while not Camera do
 	task.wait(0.1)
@@ -12293,7 +12317,9 @@ end)()
 do
 	local n = #tabs
 	if n > 0 then
-		local off = -((n - 1) * 6 + 24) / n
+		-- o UIListLayout/UIPadding ja desconta o padding lateral do espaco util;
+		-- o 24 extra aqui deixava um buraco no fim da linha de abas.
+		local off = -((n - 1) * 6) / n
 		for _, t in ipairs(tabs) do
 			t.btn.Size = UDim2.new(1 / n, off, 0, 28)
 			if n >= 5 then t.btn.TextSize = 12 end
