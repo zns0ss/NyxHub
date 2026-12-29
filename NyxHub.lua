@@ -365,8 +365,36 @@ local Config = {
 -- save/load/delete das configuracoes (executor: writefile/readfile/
 -- isfile/delfile + HttpService JSON). Carrega no boot ANTES da UI, e a
 -- UI usa Config como valor inicial de cada controle.
--- Config por jogo: arquivo separado por placeId (config de um jogo nao vaza pro outro)
-local CfgIO = { file = "NyxHub_config_" .. tostring(game.PlaceId) .. ".json", loaded = false }
+-- Config por jogo: arquivo pelo GameId (universo), NAO por placeId.
+-- Um jogo com lobby + duelo/arena/partida em places diferentes compartilha
+-- o mesmo arquivo; config de um jogo nao vaza pro outro.
+local cfgGid = game.GameId
+local cfgKey
+if cfgGid ~= nil and tonumber(cfgGid) ~= nil and tonumber(cfgGid) ~= 0 then
+	cfgKey = "gid_" .. tostring(cfgGid)
+else
+	cfgKey = "place_" .. tostring(game.PlaceId)
+end
+local CfgIO = { loaded = false, file = "NyxHub_config_" .. cfgKey .. ".json", legacy = {} }
+do
+	local seen = { [CfgIO.file] = true }
+	local function addLegacy(f)
+		if not seen[f] then seen[f] = true; CfgIO.legacy[#CfgIO.legacy + 1] = f end
+	end
+	-- arquivo antigo por placeId do lugar atual (migra ao carregar)
+	addLegacy("NyxHub_config_" .. tostring(game.PlaceId) .. ".json")
+	-- places conhecidos do G12, caso a config antiga tenha sido salva em outro
+	if NYX_IS_G12 then
+		local legs = {
+			94217045453265, 100484168444874, 105077286193224,
+			73442784861528, 107083982238164, 130103732127370,
+			120123860970032, 93870717579227, 96198252780526,
+			139595120953321, 106933483045037, 95525081771765,
+			117846642189388, 104769550584081, 115962734269385, 129414237730485,
+		}
+		for i = 1, #legs do addLegacy("NyxHub_config_" .. tostring(legs[i]) .. ".json") end
+	end
+end
 
 function CfgIO.http()
 	local ok, hs = pcall(function() return game:GetService("HttpService") end)
@@ -411,14 +439,24 @@ function CfgIO.hasFile()
 end
 
 function CfgIO.load()
-	if not CfgIO.hasFile() or type(readfile) ~= "function" then return false end
-	local okR, txt = pcall(readfile, CfgIO.file)
+	if type(readfile) ~= "function" or type(isfile) ~= "function" then return false end
+	local src = CfgIO.file
+	local okE, ex = pcall(isfile, src)
+	if not (okE and ex == true) and type(CfgIO.legacy) == "table" then
+		for i = 1, #CfgIO.legacy do
+			local f = CfgIO.legacy[i]
+			local okL, exL = pcall(isfile, f)
+			if okL and exL == true then src = f; break end
+		end
+	end
+	local okR, txt = pcall(readfile, src)
 	if not okR or type(txt) ~= "string" or #txt == 0 then return false end
 	local hs = CfgIO.http()
 	if not hs then return false end
 	local okD, data = pcall(function() return hs:JSONDecode(txt) end)
 	if not okD or type(data) ~= "table" then return false end
 	CfgIO.merge(Config, data)
+	if src ~= CfgIO.file then pcall(CfgIO.save) end
 	return true
 end
 
@@ -432,9 +470,20 @@ function CfgIO.save()
 end
 
 function CfgIO.delete()
-	if not CfgIO.hasFile() then return true end
 	if type(delfile) ~= "function" then return false end
-	return (pcall(delfile, CfgIO.file))
+	local okAll = true
+	local function rm(f)
+		if type(isfile) == "function" then
+			local okE, ex = pcall(isfile, f)
+			if not (okE and ex == true) then return end
+		end
+		if not (pcall(delfile, f)) then okAll = false end
+	end
+	rm(CfgIO.file)
+	if type(CfgIO.legacy) == "table" then
+		for i = 1, #CfgIO.legacy do rm(CfgIO.legacy[i]) end
+	end
+	return okAll
 end
 
 CfgIO.loaded = CfgIO.load()
