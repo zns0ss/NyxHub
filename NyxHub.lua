@@ -179,6 +179,9 @@ NYX_IS_G12 = (function()
 	return gid == 9051406594 or gid == 7169816995 or gid == 9687615739
 end)()
 
+-- Jogo 13: Anomaly Airlines (placeId 89331312018785) — ESP anomalia.
+NYX_IS_G13 = game.PlaceId == 89331312018785
+
 while not Camera do
 	task.wait(0.1)
 	Camera = Workspace.CurrentCamera
@@ -355,6 +358,10 @@ local Config = {
 	G12Hit = {
 		Enabled = false,
 		Range   = 80,
+	},
+	-- Jogo 13 (Anomaly Airlines): ESP do passageiro anomalo.
+	G13Anom = {
+		Enabled = false,
 	},
 	-- nil = detecta sozinho pelo cutout/insets.
 	-- Se em outro aparelho continuar torto, fixe o valor.
@@ -9378,7 +9385,318 @@ end)()
 end)()
 
 
+--══════════════════════════════════════════════════════════════════════
+-- JOGO 13 (placeId 89331312018785): Anomaly Airlines — ESP anomalia
+--   Passageiros ficam tagueados AA_Passenger / dentro de ...Passengers.
+--   O server entrega o alvo no ScanResult(alvo, true) e no
+--   RevolverShot(..., alvo, "Anomaly"); guardamos o modelo marcado.
+--   Tambem procuramos pistas replicadas no modelo: atributos com
+--   Anomaly/Glitch, tag AA_GlowEyes, partes extras Third*/Stretched*,
+--   e outliers contra os outros passageiros do mesmo voo (cabeca,
+--   numero de partes, transparencia de parte do corpo).
+--══════════════════════════════════════════════════════════════════════
+;(function()
+	if not NYX_IS_G13 then return end
+
+	local CS = game:GetService("CollectionService")
+	local G13 = {
+		dead = false,
+		known = setmetatable({}, { __mode = "k" }),
+		esp = {},
+		conns = {},
+		bound = false,
+		status = "",
+		count = 0,
+	}
+	_G.__NyxG13 = G13
+
+	local STD = {
+		HumanoidRootPart = true, Head = true, UpperTorso = true, LowerTorso = true,
+		LeftUpperArm = true, LeftLowerArm = true, LeftHand = true,
+		RightUpperArm = true, RightLowerArm = true, RightHand = true,
+		LeftUpperLeg = true, LeftLowerLeg = true, LeftFoot = true,
+		RightUpperLeg = true, RightLowerLeg = true, RightFoot = true,
+		Torso = true, ["Left Arm"] = true, ["Right Arm"] = true, ["Left Leg"] = true, ["Right Leg"] = true,
+	}
+
+	local function isPassengerModel(m)
+		if not m or not m:IsA("Model") then return false end
+		local ok, ret = pcall(function()
+			if CS:HasTag(m, "AA_Passenger") then return true end
+			local p = m.Parent
+			return p ~= nil and p.Name == "Passengers"
+		end)
+		return ok and ret == true
+	end
+
+	local function collect()
+		local list, seen = {}, {}
+		local function add(m)
+			if m and m:IsA("Model") and m:IsDescendantOf(workspace) and not seen[m] and isPassengerModel(m) then
+				seen[m] = true
+				list[#list + 1] = m
+			end
+		end
+		local okT, tagged = pcall(function() return CS:GetTagged("AA_Passenger") end)
+		if okT and type(tagged) == "table" then
+			for _, m in ipairs(tagged) do add(m) end
+		end
+		local okF, flights = pcall(function() return workspace:FindFirstChild("Flights") end)
+		if okF and flights then
+			local okD, desc = pcall(function() return flights:GetDescendants() end)
+			if okD and type(desc) == "table" then
+				for _, d in ipairs(desc) do
+					if d:IsA("Folder") and d.Name == "Passengers" then
+						for _, c in ipairs(d:GetChildren()) do add(c) end
+					end
+				end
+			end
+		end
+		return list
+	end
+
+	local function flightKey(m)
+		local p = m.Parent
+		for _ = 1, 12 do
+			if not p or p == workspace then break end
+			if string.sub(p.Name, 1, 7) == "Flight_" then return p end
+			p = p.Parent
+		end
+		return workspace
+	end
+
+	local function readAttributes(m)
+		local out = nil
+		local ok, attrs = pcall(function() return m:GetAttributes() end)
+		if ok and type(attrs) == "table" then
+			for k, v in pairs(attrs) do
+				local kl = string.lower(tostring(k))
+				if kl:find("anomal", 1, true) then
+					if v ~= nil and v ~= false and v ~= 0 and v ~= "" then
+						out = tostring(k) .. "=" .. tostring(v)
+					end
+				elseif kl:find("glitch", 1, true) then
+					if (type(v) == "number" and v ~= 0) or v == true then
+						out = tostring(k) .. "=" .. tostring(v)
+					end
+				elseif type(v) == "string" and string.lower(v):find("anomal", 1, true) then
+					out = tostring(k) .. "=" .. v
+				end
+			end
+		end
+		return out
+	end
+
+	local function scanInfo(m)
+		local info = {
+			model = m, root = m:FindFirstChild("HumanoidRootPart"), head = nil,
+			partN = 0, headS = 0, transp = 0, extra = false, glow = false, attr = nil,
+		}
+		local head = m:FindFirstChild("Head")
+		if head and head:IsA("BasePart") then
+			info.head = head
+			info.headS = head.Size.X + head.Size.Y + head.Size.Z
+		end
+		local okD, desc = pcall(function() return m:GetDescendants() end)
+		if okD and type(desc) == "table" then
+			for _, d in ipairs(desc) do
+				if d:IsA("BasePart") then
+					info.partN = info.partN + 1
+					if STD[d.Name] then
+						local tr = d.Transparency or 0
+						local ltm = d.LocalTransparencyModifier or 0
+						if tr > 0.85 or ltm > 0.85 then info.transp = info.transp + 1 end
+					else
+						local nm = tostring(d.Name)
+						if string.find(nm, "Third", 1, true) or string.find(nm, "Stretched", 1, true) or string.find(nm, "Anomaly", 1, true) then
+							info.extra = true
+						end
+					end
+				end
+				if not info.glow then
+					local okH, has = pcall(function() return CS:HasTag(d, "AA_GlowEyes") end)
+					if okH and has then info.glow = true end
+				end
+			end
+		end
+		info.attr = readAttributes(m)
+		return info
+	end
+
+	local function evaluate()
+		local list = collect()
+		local infos = {}
+		local groups = {}
+		for _, m in ipairs(list) do
+			local inf = scanInfo(m)
+			inf.key = flightKey(m)
+			infos[#infos + 1] = inf
+			local g = groups[inf.key]
+			if not g then g = {}; groups[inf.key] = g end
+			g[#g + 1] = inf
+		end
+		for _, g in pairs(groups) do
+			local n = #g
+			local sumHead, sumParts, sumTransp = 0, 0, 0
+			for _, i in ipairs(g) do
+				sumHead = sumHead + i.headS
+				sumParts = sumParts + i.partN
+				sumTransp = sumTransp + i.transp
+			end
+			for _, i in ipairs(g) do
+				local anom = G13.known[i.model] == true
+				if i.attr then anom = true end
+				if i.glow then anom = true end
+				if i.extra then anom = true end
+				if n >= 2 then
+					local oHead = (sumHead - i.headS) / (n - 1)
+					local oParts = (sumParts - i.partN) / (n - 1)
+					local oTransp = (sumTransp - i.transp) / (n - 1)
+					if oHead > 0 and (i.headS > oHead * 1.35 + 0.5 or (oHead > 0.8 and i.headS < oHead * 0.70 - 0.4)) then
+						anom = true
+					end
+					if oParts > 0 and i.partN > oParts + 4 then anom = true end
+					if i.transp >= 1 and oTransp < 0.5 then anom = true end
+				end
+				i.anom = anom
+			end
+		end
+		return infos
+	end
+
+	local function clearOne(m)
+		local e = G13.esp[m]
+		if e then
+			if e.hl then pcall(function() e.hl:Destroy() end) end
+			if e.bb then pcall(function() e.bb:Destroy() end) end
+			G13.esp[m] = nil
+		end
+	end
+
+	local function clearAll()
+		for m in pairs(G13.esp) do clearOne(m) end
+		G13.esp = {}
+		G13.count = 0
+	end
+	G13.clearAll = clearAll
+
+	local function apply(info)
+		local m = info.model
+		local e = G13.esp[m]
+		if not e then
+			local hl = Instance.new("Highlight")
+			hl.Name = "NyxAnomalyESP"
+			hl.Adornee = m
+			hl.FillColor = Color3.fromRGB(255, 40, 40)
+			hl.OutlineColor = Color3.fromRGB(255, 230, 80)
+			hl.FillTransparency = 0.45
+			hl.OutlineTransparency = 0
+			hl.DepthMode = Enum.HighlightDepthMode.AlwaysOnTop
+			hl.Parent = m
+			local head = info.head or info.root or m
+			local bb = Instance.new("BillboardGui")
+			bb.Name = "NyxAnomalyTag"
+			bb.Adornee = head
+			bb.Size = UDim2.fromOffset(140, 26)
+			bb.StudsOffset = Vector3.new(0, 2.2, 0)
+			bb.AlwaysOnTop = true
+			bb.MaxDistance = 500
+			bb.Parent = m
+			local lbl = Instance.new("TextLabel")
+			lbl.BackgroundTransparency = 1
+			lbl.Size = UDim2.fromScale(1, 1)
+			lbl.Text = "ANOMALIA"
+			lbl.Font = Enum.Font.GothamBold
+			lbl.TextSize = 18
+			lbl.TextColor3 = Color3.fromRGB(255, 80, 60)
+			lbl.TextStrokeTransparency = 0
+			lbl.TextStrokeColor3 = Color3.fromRGB(0, 0, 0)
+			lbl.Parent = bb
+			e = { hl = hl, bb = bb, lbl = lbl }
+			G13.esp[m] = e
+		end
+		local head = info.head or info.root or m
+		pcall(function() e.bb.Adornee = head end)
+	end
+
+	local function runEsp()
+		if not (Config.G13Anom and Config.G13Anom.Enabled == true) then
+			if next(G13.esp) ~= nil then clearAll() end
+			G13.status = ""
+			return
+		end
+		local infos = evaluate()
+		local keep = {}
+		local n = 0
+		for _, info in ipairs(infos) do
+			if info.anom and info.model.Parent then
+				keep[info.model] = true
+				n = n + 1
+				apply(info)
+			end
+		end
+		for m in pairs(G13.esp) do
+			if not keep[m] or m.Parent == nil then clearOne(m) end
+		end
+		G13.count = n
+		if n > 0 then
+			G13.status = string.format("anomalia detectada: %d", n)
+		else
+			G13.status = string.format("passageiros: %d | aguardando scan/dica", #infos)
+		end
+	end
+
+	local function bind()
+		if G13.bound then return end
+		local rem = ReplicatedStorage:FindFirstChild("Remotes")
+		if not rem then return end
+		local sr = rem:FindFirstChild("ScanResult")
+		local rs = rem:FindFirstChild("RevolverShot")
+		if not (sr or rs) then return end
+		G13.bound = true
+		if sr then
+			G13.conns[#G13.conns + 1] = sr.OnClientEvent:Connect(function(target, isAnom)
+				if isAnom == true and typeof(target) == "Instance" and target:IsA("Model") then
+					G13.known[target] = true
+				end
+			end)
+		end
+		if rs then
+			G13.conns[#G13.conns + 1] = rs.OnClientEvent:Connect(function(...)
+				local model, anom = nil, false
+				for i = 1, select("#", ...) do
+					local v = select(i, ...)
+					if type(v) == "Instance" and v:IsA("Model") then model = v end
+					if v == "Anomaly" then anom = true end
+				end
+				if anom and model then G13.known[model] = true end
+			end)
+		end
+	end
+
+	function G13.shutdown()
+		G13.dead = true
+		for i = 1, #G13.conns do
+			pcall(function() G13.conns[i]:Disconnect() end)
+		end
+		G13.conns = {}
+		clearAll()
+		G13.known = setmetatable({}, { __mode = "k" })
+	end
+
+	task.spawn(function()
+		while not G13.dead do
+			pcall(bind)
+			pcall(runEsp)
+			task.wait(0.2)
+		end
+	end)
+end)()
+
 local function onFrame()
+	if NYX_IS_G13 then
+		return
+	end
 	if NYX_IS_G12 then
 		-- jogo 12: a logica roda no tick do _G.__NyxG12; sem aim/ESP generico
 		return
@@ -10150,6 +10468,10 @@ local function closeUI()
 	if NYX_IS_G12 then
 		local g12 = rawget(_G, "__NyxG12")
 		if g12 and g12.shutdown then pcall(g12.shutdown) end
+	end
+	if NYX_IS_G13 then
+		local g13 = rawget(_G, "__NyxG13")
+		if g13 and g13.shutdown then pcall(g13.shutdown) end
 	end
 	if g3FireBtnConn then pcall(function() g3FireBtnConn:Disconnect() end) end
 	if g3MouseConn then pcall(function() g3MouseConn:Disconnect() end) end
@@ -10933,7 +11255,7 @@ end)
 -- os ~200 locals do chunk principal; no G7 (Make Anything), G8 (luta +
 -- craft) e G9 (adagas) não cria nada.
 ;(function()
-if IS_G7 or IS_G8 or IS_G9 or NYX_IS_G10 or NYX_IS_G11 or NYX_IS_G12 then return end
+if IS_G7 or IS_G8 or IS_G9 or NYX_IS_G10 or NYX_IS_G11 or NYX_IS_G12 or NYX_IS_G13 then return end
 
 local PageAimbot = newTab("Aimbot", "Aimbot")
 local PageESP    = newTab("ESP", "ESP")
@@ -12324,6 +12646,51 @@ end)()
 end)()
 
 
+;(function()
+	if not NYX_IS_G13 then return end
+	local PageAnom = newTab("Anomalia", "Anomalia")
+	section(PageAnom, "ESP anomalia")
+	toggle(PageAnom, "ESP anomalia (destaca o passageiro anomalo)", Config.G13Anom.Enabled == true, function(v)
+		Config.G13Anom.Enabled = v
+		if not v then
+			local g = rawget(_G, "__NyxG13")
+			if g and g.clearAll then pcall(g.clearAll) end
+		end
+	end)
+	local status = new("TextLabel", {
+		Parent = PageAnom,
+		BackgroundTransparency = 1,
+		Size = UDim2.new(1, 0, 0, 18),
+		Text = "",
+		Font = FONT,
+		TextSize = 12,
+		TextColor3 = T.text,
+		TextXAlignment = Enum.TextXAlignment.Left,
+		LayoutOrder = nextOrder(PageAnom),
+	})
+	task.spawn(function()
+		while status.Parent do
+			local g = rawget(_G, "__NyxG13")
+			local txt = ""
+			if Config.G13Anom and Config.G13Anom.Enabled == true and g and type(g.status) == "string" then txt = g.status end
+			if status.Text ~= txt then status.Text = txt end
+			task.wait(0.25)
+		end
+	end)
+	new("TextLabel", {
+		Parent = PageAnom,
+		BackgroundTransparency = 1,
+		Size = UDim2.new(1, 0, 0, 70),
+		Text = "Escuta ScanResult/RevolverShot (quando o server confirma o alvo), le atributos com Anomaly/Glitch, tag AA_GlowEyes, partes extras Third/Stretched e outliers de cabeca/partes/transparencia contra os outros passageiros do mesmo voo. Marca com contorno vermelho AlwaysOnTop + texto ANOMALIA.",
+		Font = FONT,
+		TextSize = 11,
+		TextColor3 = T.muted,
+		TextWrapped = true,
+		TextXAlignment = Enum.TextXAlignment.Left,
+		TextYAlignment = Enum.TextYAlignment.Top,
+		LayoutOrder = nextOrder(PageAnom),
+	})
+end)()
 -- ESP sempre no hub: nos jogos com UI propria (G7/G8/G9) a aba ESP e
 -- criada aqui (depois das abas do jogo, antes de Config).
 ;(function()
