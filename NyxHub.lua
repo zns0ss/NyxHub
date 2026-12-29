@@ -9754,6 +9754,14 @@ end)()
 
 		local okD, desc = pcall(function() return m:GetDescendants() end)
 		if not okD or type(desc) ~= "table" then desc = {} end
+		local function propParent(d)
+			local p = d.Parent
+			while p and p ~= m do
+				if (p:IsA("Model") or p:IsA("Folder")) and PROPS[p.Name] then return p.Name end
+				p = p.Parent
+			end
+			return nil
+		end
 		local function inSkip(d)
 			local p = d.Parent
 			while p and p ~= m do
@@ -9763,13 +9771,20 @@ end)()
 			end
 			return false
 		end
+		local propParts = {}
 		local present, hidden = {}, {}
 		local headCount, accHidden = 0, false
 		for _, d in ipairs(desc) do
 			if d:IsA("Accessory") then
 				local hh = d:FindFirstChild("Handle")
 				if hh and hh:IsA("BasePart") and (hh.Transparency or 0) > 0.5 then accHidden = true end
-			elseif d:IsA("BasePart") and not inSkip(d) then
+			elseif d:IsA("BasePart") then
+				local pn = propParent(d)
+				if pn then
+					local pl = propParts[pn]
+					if not pl then pl = {}; propParts[pn] = pl end
+					pl[#pl + 1] = d
+				elseif not inSkip(d) then
 				local nm = d.Name
 				if nm == "Head" then headCount = headCount + 1 end
 				if expected[nm] then
@@ -9787,6 +9802,7 @@ end)()
 						inf.unknown[nm] = true
 						addSig(inf, "estranha:" .. nm)
 					end
+				end
 				end
 			end
 		end
@@ -9822,10 +9838,10 @@ end)()
 			local roll = math.abs(head.CFrame.RightVector:Dot(tors2.CFrame.UpVector))
 			if roll > 0.85 then addSig(inf, "pose:roll") end
 			local fwdDot = head.CFrame.LookVector:Dot(tors2.CFrame.LookVector)
-			if fwdDot < -0.35 then addSig(inf, "pose:back") end
+			if fwdDot < -0.10 then addSig(inf, "pose:back") end
 			if (head.Position - tors2.Position).Magnitude > 2.3 then addSig(inf, "pose:far") end
 			local upY = tors2.CFrame.UpVector.Y
-			if upY < 0.78 and upY > -0.35 then addSig(inf, "pose:tilt") end
+			if upY < 0.80 and upY > -0.35 then addSig(inf, "pose:tilt") end
 			local low = body:FindFirstChild("LowerTorso")
 			if low and low:IsA("BasePart") then
 				if tors2.CFrame.LookVector:Dot(low.CFrame.LookVector) < -0.35 then addSig(inf, "pose:twist") end
@@ -9835,6 +9851,17 @@ end)()
 				local loLeg = body:FindFirstChild(side .. "LowerLeg")
 				if upLeg and loLeg and upLeg:IsA("BasePart") and loLeg:IsA("BasePart") then
 					if upLeg.CFrame.LookVector:Dot(loLeg.CFrame.LookVector) < -0.5 then addSig(inf, "pose:joelho") end
+				end
+				-- braco levantado 180 (HandsUp): up do UpperArm vira pro chao
+				local ua = body:FindFirstChild(side .. "UpperArm")
+				if ua and ua:IsA("BasePart") and tors2.CFrame.UpVector.Y > 0.7 then
+					if ua.CFrame.UpVector:Dot(tors2.CFrame.UpVector) < -0.5 then addSig(inf, "pose:braco") end
+				end
+				-- mao torcida 180 contra o antebraco (HandSpin)
+				local la = body:FindFirstChild(side .. "LowerArm")
+				local hd = body:FindFirstChild(side .. "Hand")
+				if la and hd and la:IsA("BasePart") and hd:IsA("BasePart") then
+					if hd.CFrame.LookVector:Dot(la.CFrame.LookVector) < -0.35 then addSig(inf, "pose:mao") end
 				end
 			end
 			-- proporcao cabeca/tronco e braco/tronco (funciona sem maioria, cabine de 2)
@@ -9851,12 +9878,32 @@ end)()
 				end
 			end
 		end
+		if next(propParts) then
+			local baseUp = tors2 and tors2.CFrame.UpVector or nil
+			for pn, pl in pairs(propParts) do
+				local vis = 0
+				for _, d in ipairs(pl) do
+					local tr = d.Transparency or 0
+					if tr <= 0.5 then
+						vis = vis + 1
+						local s = d.Size
+						-- parte "em pe" (Y maior que X e bem maior que Z): prop virado
+						-- 180 (UpsideDown) deixa o up dela apontando pro chao
+						if baseUp and s.Y > s.X * 1.05 and s.Y > s.Z * 2 then
+							if d.CFrame.UpVector:Dot(baseUp) < -0.6 then addSig(inf, "prop:virado:" .. pn) end
+						end
+					end
+				end
+				if #pl > 0 and vis == 0 then addSig(inf, "prop:oculto:" .. pn) end
+			end
+		end
 		if inf.root and inf.root.CFrame.UpVector.Y < 0.35 then addSig(inf, "pose:flip") end
 
 		if tors2 then
 			pcall(function()
 				local c = tors2.Color
 				if (c.R + c.G + c.B) < 0.30 then addSig(inf, "cor:escuro") end
+				if (c.B - c.R) > 0.15 and c.B > 0.55 then addSig(inf, "cor:azul") end
 				if tors2.Material == Enum.Material.Slate then addSig(inf, "material:pedra") end
 				if tors2.Material == Enum.Material.Neon then addSig(inf, "material:neon") end
 			end)
@@ -10454,7 +10501,15 @@ end)()
 					local s = d.Size
 					local c = d.Color
 					local extra = ""
-					if d.Name == "Head" or d.Name == "UpperTorso" or d.Name == "LowerTorso" then
+					local wantVec = d.Name == "Head" or d.Name == "UpperTorso" or d.Name == "LowerTorso" or d.Name == "LeftUpperArm" or d.Name == "RightUpperArm"
+					if not wantVec then
+						local pp = d.Parent
+						while pp and pp ~= m do
+							if PROPS[pp.Name] and (pp:IsA("Model") or pp:IsA("Folder")) then wantVec = true; break end
+							pp = pp.Parent
+						end
+					end
+					if wantVec then
 						local cf_ = d.CFrame
 						if cf_ then
 							local l, r, u = cf_.LookVector, cf_.RightVector, cf_.UpVector
@@ -10486,9 +10541,30 @@ end)()
 		local lines = {}
 		lines[#lines + 1] = "=== NyxHub G13 cabine dump ==="
 		lines[#lines + 1] = "place=" .. tostring(game.PlaceId) .. " version=" .. tostring(game.PlaceVersion)
-		lines[#lines + 1] = "RoundId=" .. tostring(PLAYER:GetAttribute("RoundId")) .. " Phase=" .. tostring(PLAYER:GetAttribute("RoundPhase")) .. " Cabin=" .. tostring(PLAYER:GetAttribute("RoundCabin")) .. " Out=" .. tostring(PLAYER:GetAttribute("RoundOut"))
+		lines[#lines + 1] = "RoundId=" .. tostring(PLAYER:GetAttribute("RoundId")) .. " Phase=" .. tostring(PLAYER:GetAttribute("RoundPhase")) .. " Cabin=" .. tostring(PLAYER:GetAttribute("RoundCabin")) .. " Class=" .. tostring(PLAYER:GetAttribute("RoundClass")) .. " Section=" .. tostring(PLAYER:GetAttribute("RoundSection")) .. " Out=" .. tostring(PLAYER:GetAttribute("RoundOut"))
 		lines[#lines + 1] = "ScannerCharges=" .. tostring(PLAYER:GetAttribute("ScannerCharges")) .. " ScansOwned=" .. tostring(PLAYER:GetAttribute("ScansOwned"))
 		lines[#lines + 1] = "cab=" .. tostring(cab and cab:GetFullName() or "nil") .. " passageiros=" .. tostring(#infos)
+		do
+			local org = cab and cab:GetAttribute("Origin")
+			if typeof(org) == "Vector3" then
+				lines[#lines + 1] = string.format("cabOrigin=%.2f,%.2f,%.2f", org.X, org.Y, org.Z)
+			end
+			local seats, ys = {}, {}
+			if cab then
+				local okd, dd = pcall(function() return cab:GetDescendants() end)
+				if okd and type(dd) == "table" then
+					for _, sd in ipairs(dd) do
+						if sd:IsA("BasePart") and string.find(string.lower(sd.Name), "seat", 1, true) then
+							seats[#seats + 1] = sd
+							ys[#ys + 1] = sd.Position.Y
+						end
+					end
+				end
+			end
+			table.sort(ys)
+			local medY = #ys > 0 and ys[math.ceil(#ys / 2)] or nil
+			lines[#lines + 1] = string.format("cabSeatParts=%d medSeatY=%s sample=%s", #seats, medY and string.format("%.2f", medY) or "nil", seats[1] and tostring(seats[1].Name) or "-")
+		end
 		for _, info in ipairs(infos) do lines[#lines + 1] = dumpInfo(info) end
 		local txt = table.concat(lines, "\n")
 		local okW = false
