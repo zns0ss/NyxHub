@@ -9390,23 +9390,31 @@ end)()
 
 --══════════════════════════════════════════════════════════════════════
 -- JOGO 13 (placeId 89331312018785): Anomaly Airlines — ESP anomalia
---   Dois metodos:
---   1) AUTO-SCAN (principal): dispara os mesmos remotes do scanner
---      (ScanStart/ScanFinish) em cada passageiro da cabine atual; o
---      servidor responde ScanResult(alvo, isAnomaly) e isso confirma
---      a anomalia sem palpite. Usa 1 carga de scan por passageiro
---      testado e para quando acha a anomalia. Restaura o item segurado.
---   2) FALLBACK (se auto-scan nao funcionar ou estiver desligado):
---      assinaturas que passageiro normal nao tem: atributo de tipo de
---      anomalia/"anomal", rosto Mangled/NoMouth/ThreeEyes/Smile/Grin/
---      vazio, parte do corpo transparente (>0.25), partes Third*/
---      StretchedNeck/SecondHead/HeldHead/HeldHair/Echo/Afterimage/
---      Torn/Part extra, tamanho de parte fora do tamanho majoritario
---      dos passageiros, cabeca muito virada/entortada/afastada do
---      tronco, corpo de cabeca pra baixo, direcao contraria ao voo e
---      altura fora da cabine.
+--   O ESP nao depende de carga de scanner (ScannerCharges/ScansOwned):
+--   com 0 carga o auto-scan nem tenta; quem marca e o detector de dicas.
+--   AUTO-SCAN (opcional, so roda com carga > 0): ScanStart/ScanFinish e o
+--   servidor responde ScanResult(alvo, isAnomaly) — 1 carga por passageiro
+--   testado; para no primeiro confirmado.
+--   DICAS (sempre, com ou sem carga): compara cada passageiro com o rig
+--   normal R15/R6 e com os outros passageiros da cabine:
+--     - pecas: Third*/StretchedNeck/SecondHead/HeldHead/HeldHair/Echo/Torn/
+--       Afterimage/Mask/Tee/"Part" solto; clone extra do rig (Head
+--       duplicado); peca do corpo sumindo (Transparency > 0.25) ou faltando;
+--       acessorio escondido;
+--     - rosto: textura fora do neutro do PassengerFaces (Mangled, ThreeEyes,
+--       NoMouth, Smile...), vazio (Faceless) ou escondido;
+--     - pose: cabeca virada 180 (HeadBack)/torta (NeckSnap)/longe do tronco
+--       (LongNeck), tronco girado 180 (Twisted) ou inclinado (Leaning),
+--       joelho dobrado ao contrario (WrongKnees), corpo de cabeca pra baixo;
+--     - cor/material: corpo quase preto (Shade), Slate (Petrified), Neon;
+--     - movimento: giro/oscilacao/escala/mesh/rosto mudando entre amostras
+--       (Spinner, Rocking, Shaking, Jitters, Floating, BalloonHead,
+--       HeadPulse, Stare, Rubberneck, Spasm, HandSpin, DartingEyes...);
+--     - comparacao: tamanho fora do majoritario, altura fora do grupo,
+--       distancia do assento diferente, peca com nome estranho unico;
+--     - atributos com nome/valor de anomalia; prop do idle faltando.
 --   Passageiro morto/caido (Down ou Health<=0) nunca recebe dica.
---   Confirmado humano (scan falso ou tiro "Human") bloqueia dicas.
+--   Humano confirmado (scan/tiro "Human") bloqueia dicas; "Anomaly" confirma.
 --   Cabine atual = mesma logica do jogo: Flight_<RoundId> + Origin.
 --══════════════════════════════════════════════════════════════════════
 ;(function()
@@ -9419,15 +9427,46 @@ end)()
 	local KINDS = {}
 	for w in string.gmatch("HeadBack LongNeck Headless Twisted HandsUp BigHead NeckSnap MissingArm Watcher Grin Snap Shaking MixUp EmptyHands UpsideDown Floating Ghost BreathingBag RedEyes ExtraArm TwoHeads LongArm HeadInLap TinyHead Sinking Faceless Spinner Rocking Earworm Blindfold Leaning WrongSide Hollow Echo Petrified Shade Marionette FloatingProp RedScreen Flicker Jitters FlashingProp Cold NoHandle Shuffle ThreeEyes NoMouth BadDream DartingEyes ScribbledPaper ScribbledBook Spasm Stare Rubberneck PopUp Grabber NightWatch SeatWarp HandSpin SeatHopper ColdBreath Telltale WrongKnees BalloonHead Uneven Afterglow WrongSeat DeadScreen Doomscroll FrontCamera BottomlessCup SelfReading SelfWriting PhantomWatch NightStand Event_Birthday Event_Clones Event_EmptyOrNot Event_SixSeven Event_Parasite Event_Run Event_Doppelganger Event_Mannequins Event_Frozen Event_Ambush Event_Oxygen Event_DeadPower Event_Music Smile HeadPulse WrongClothes OddObject Gut Copycat OnRepeat", "%S+") do KINDS[w] = true end
 
+	local R15 = {
+		Head = true, UpperTorso = true, LowerTorso = true,
+		LeftUpperArm = true, LeftLowerArm = true, LeftHand = true,
+		RightUpperArm = true, RightLowerArm = true, RightHand = true,
+		LeftUpperLeg = true, LeftLowerLeg = true, LeftFoot = true,
+		RightUpperLeg = true, RightLowerLeg = true, RightFoot = true,
+	}
+	local R6 = { Head = true, Torso = true, ["Left Arm"] = true, ["Right Arm"] = true, ["Left Leg"] = true, ["Right Leg"] = true }
+	local STD = {}
+	for k in pairs(R15) do STD[k] = true end
+	for k in pairs(R6) do STD[k] = true end
+	-- props de idle (PassengerIdles) — partes dentro deles nao contam como "estranhas"
+	local PROPS = {
+		Newspaper = true, Sandwich = true, Phone = true, Bag = true, Headphones = true,
+		BoardingTicket = true, Book = true, Notebook = true, Pen = true, Cup = true,
+		SafetyCard = true, EyeMask = true, NeckPillow = true, Watch = true,
+	}
+	local IDLE_PROPS = {
+		Newspaper = { "Newspaper" }, Sandwich = { "Sandwich" }, Phone = { "Phone" },
+		HoldingBag = { "Bag" }, Headphones = { "Headphones" }, BoardingTicket = { "BoardingTicket" },
+		Book = { "Book" }, Notebook = { "Notebook", "Pen" }, Coffee = { "Cup" },
+		SafetyCard = { "SafetyCard" }, EyeMask = { "EyeMask", "NeckPillow" }, CheckWatch = { "Watch" },
+	}
+	local STRONG = {
+		StretchedNeck = true, SecondHead = true, HeldHead = true, HeldHair = true,
+		Echo = true, Afterimage = true, Torn = true, Mask = true, Tee = true,
+	}
+
 	local G13 = {
 		dead = false,
 		known = setmetatable({}, { __mode = "k" }),
 		human = setmetatable({}, { __mode = "k" }),
 		score = setmetatable({}, { __mode = "k" }),
+		hist = setmetatable({}, { __mode = "k" }),
 		esp = {},
 		conns = {},
 		bound = false,
 		status = "",
+		flash = nil,
+		flashT = 0,
 		count = 0,
 		stats = nil,
 		rid = nil,
@@ -9436,26 +9475,17 @@ end)()
 	}
 	_G.__NyxG13 = G13
 
-	local STD = {
-		HumanoidRootPart = true, Head = true, UpperTorso = true, LowerTorso = true,
-		LeftUpperArm = true, LeftLowerArm = true, LeftHand = true,
-		RightUpperArm = true, RightLowerArm = true, RightHand = true,
-		LeftUpperLeg = true, LeftLowerLeg = true, LeftFoot = true,
-		RightUpperLeg = true, RightLowerLeg = true, RightFoot = true,
-		Torso = true, ["Left Arm"] = true, ["Right Arm"] = true, ["Left Leg"] = true, ["Right Leg"] = true,
-	}
-
-	local STRONG = {
-		StretchedNeck = true, SecondHead = true, HeldHead = true, HeldHair = true,
-		Echo = true, Afterimage = true, Torn = true,
-	}
-
 	local function addSig(inf, s)
 		if not inf.sig then
 			inf.sig = s
 		elseif not string.find(inf.sig, s, 1, true) then
 			inf.sig = inf.sig .. "+" .. s
 		end
+	end
+
+	local function dist3(a, b)
+		local dx, dy, dz = a.X - b.X, a.Y - b.Y, a.Z - b.Z
+		return math.sqrt(dx * dx + dy * dy + dz * dz)
 	end
 
 	local function isPassengerModel(m)
@@ -9592,48 +9622,33 @@ end)()
 			if (os.clock() - (G13.faceTried or 0)) < 5 then return nil end
 		end
 		G13.faceTried = os.clock()
-		local bad = {}
-		local function addSet(v)
+		local neutral, anom = {}, {}
+		local function add(set, v)
 			if type(v) == "string" then
-				if v ~= "" then bad[v] = true end
+				if v ~= "" then set[v] = true end
 			elseif type(v) == "table" then
 				for _, x in ipairs(v) do
-					if type(x) == "string" and x ~= "" then bad[x] = true end
+					if type(x) == "string" and x ~= "" then set[x] = true end
 				end
 			end
 		end
 		local ok = pcall(function()
-			local rs = game:GetService("ReplicatedStorage")
+			local rs = ReplicatedStorage
 			local shared = rs:FindFirstChild("Shared")
 			local pf = shared and shared:FindFirstChild("PassengerFaces")
 			if not pf then return end
 			local faces = require(pf)
 			if type(faces) ~= "table" then return end
-			for _, k in ipairs({ "Mangled", "NoMouth", "ThreeEyes", "Smile", "Grin", "Faceless" }) do
-				addSet(faces[k])
+			add(neutral, faces.Neutral)
+			add(neutral, faces.Dart)
+			for _, k in ipairs({ "Mangled", "NoMouth", "ThreeEyes", "Smile", "Grin", "Faceless", "Shade", "Red" }) do
+				add(anom, faces[k])
 			end
-			addSet(faces.Neutral)
-			addSet(faces.Dart)
 		end)
-		if ok and next(bad) ~= nil then
-			-- remove rostos normais do conjunto de anomalia
-			local ok2 = pcall(function()
-				local rs = game:GetService("ReplicatedStorage")
-				local shared = rs:FindFirstChild("Shared")
-				local pf = shared and shared:FindFirstChild("PassengerFaces")
-				if not pf then return end
-				local faces = require(pf)
-				local function del(v)
-					if type(v) == "string" then bad[v] = nil
-					elseif type(v) == "table" then for _, x in ipairs(v) do if type(x) == "string" then bad[x] = nil end end end
-				end
-				del(faces.Neutral)
-				del(faces.Dart)
-			end)
-			if ok2 and next(bad) ~= nil then
-				G13.faces = bad
-				return bad
-			end
+		if ok and next(neutral) ~= nil then
+			for k in pairs(neutral) do anom[k] = nil end
+			G13.faces = { neutral = neutral, anom = anom }
+			return G13.faces
 		end
 		G13.faces = false
 		return nil
@@ -9655,8 +9670,63 @@ end)()
 		return false
 	end
 
-	local function scanInfo(m)
-		local inf = { model = m, sig = nil, sizes = {} }
+	-- movimento/escala/rosto mudando entre amostras (anomalias animadas)
+	local function dynCheck(inf, now)
+		local m = inf.model
+		local tors, head = inf.torso, inf.head
+		if not (tors and head) then G13.hist[m] = nil; return end
+		local tcf, hcf = tors.CFrame, head.CFrame
+		local mesh = head:FindFirstChildOfClass("SpecialMesh")
+		local msz = mesh and mesh.Scale or nil
+		local hand = inf.hand
+		local handLook = hand and hand.CFrame.LookVector or nil
+		local sample = {
+			t = now, tpos = tcf.Position, tlook = tcf.LookVector,
+			hpos = hcf.Position, hlook = hcf.LookVector, hsz = head.Size,
+			msz = msz, hand = handLook, face = inf.faceTex,
+		}
+		local h = G13.hist[m]
+		if not h then
+			G13.hist[m] = { list = { sample } }
+			return
+		end
+		local list = h.list
+		list[#list + 1] = sample
+		while #list > 1 and (now - list[1].t) > 1.0 do table.remove(list, 1) end
+		if #list < 2 then return end
+		local function dot(a, b) return a.X * b.X + a.Y * b.Y + a.Z * b.Z end
+		local hitRot, hitPos, hitHRot, hitHPos, hitSz, hitMesh, hitHand, hitFace = false, false, false, false, false, false, false, false
+		for i = 1, #list - 1 do
+			local o = list[i]
+			if now - o.t >= 0.18 then
+				if 1 - dot(sample.tlook, o.tlook) > 0.05 then hitRot = true end
+				if dist3(sample.tpos, o.tpos) > 0.12 then hitPos = true end
+				if 1 - dot(sample.hlook, o.hlook) > 0.07 then hitHRot = true end
+				if dist3(sample.hpos, o.hpos) > 0.15 then hitHPos = true end
+				local dh = dist3(sample.hsz, o.hsz)
+				if dh > 0.08 * math.max(o.hsz.X, o.hsz.Y, o.hsz.Z, 0.01) then hitSz = true end
+				if sample.msz and o.msz then
+					local dm = dist3(sample.msz, o.msz)
+					if dm > 0.06 * math.max(o.msz.X, o.msz.Y, o.msz.Z, 0.01) then hitMesh = true end
+				end
+				if sample.hand and o.hand then
+					if 1 - dot(sample.hand, o.hand) > 0.08 then hitHand = true end
+				end
+				if sample.face and o.face and sample.face ~= o.face then hitFace = true end
+			end
+		end
+		if hitRot then addSig(inf, "mov:rot") end
+		if hitPos then addSig(inf, "mov:pos") end
+		if hitHRot then addSig(inf, "mov:cabeca") end
+		if hitHPos then addSig(inf, "mov:cabeca-pos") end
+		if hitSz then addSig(inf, "mov:escala") end
+		if hitMesh then addSig(inf, "mov:mesh") end
+		if hitHand then addSig(inf, "mov:mao") end
+		if hitFace then addSig(inf, "mov:rosto") end
+	end
+
+	local function scanInfo(m, now)
+		local inf = { model = m, sig = nil, sizes = {}, unknown = {} }
 		local okB, body = pcall(findBodyModel, m)
 		if not okB or not body then body = m end
 		inf.body = body
@@ -9666,43 +9736,68 @@ end)()
 			if okH and h and h:IsA("BasePart") then head = h else head = nil end
 		end
 		inf.head = head or nil
+		local tors = body:FindFirstChild("UpperTorso") or body:FindFirstChild("Torso")
+		if not (tors and tors:IsA("BasePart")) then
+			local okT, t = pcall(function() return m:FindFirstChild("UpperTorso", true) or m:FindFirstChild("Torso", true) end)
+			if okT and t and t:IsA("BasePart") then tors = t else tors = nil end
+		end
+		inf.torso = tors or nil
 		local root = body:FindFirstChild("HumanoidRootPart") or m:FindFirstChild("HumanoidRootPart", true)
-		if not (root and root:IsA("BasePart")) then root = body:FindFirstChild("UpperTorso") or body:FindFirstChild("Torso") end
-		if root and root:IsA("BasePart") then inf.root = root end
+		if not (root and root:IsA("BasePart")) then root = nil end
+		if root then inf.root = root end
+		local hand = body:FindFirstChild("RightHand") or body:FindFirstChild("LeftHand")
+		if hand and hand:IsA("BasePart") then inf.hand = hand end
 		inf.down = isDownAttr(m, body)
 		inf.healthDead = healthDead(m, body)
 
-		local function checkChildren(container)
-			if not container then return end
-			for _, c in ipairs(container:GetChildren()) do
-				if c:IsA("BasePart") and not STD[c.Name] then
-					local nm = c.Name
-					if nm == "Part" or STRONG[nm] or string.find(nm, "Third", 1, true)
-						or string.find(nm, "Stretched", 1, true)
-						or string.find(nm, "SecondHead", 1, true)
-						or string.find(nm, "Anomaly", 1, true) then
+		local expected = R15
+		if not body:FindFirstChild("UpperTorso") and body:FindFirstChild("Torso") then expected = R6 end
+
+		local okD, desc = pcall(function() return m:GetDescendants() end)
+		if not okD or type(desc) ~= "table" then desc = {} end
+		local function inSkip(d)
+			local p = d.Parent
+			while p and p ~= m do
+				if p:IsA("Accessory") or p:IsA("Tool") or p:IsA("Accoutrement") then return true end
+				if (p:IsA("Model") or p:IsA("Folder")) and PROPS[p.Name] then return true end
+				p = p.Parent
+			end
+			return false
+		end
+		local present, hidden = {}, {}
+		local headCount, accHidden = 0, false
+		for _, d in ipairs(desc) do
+			if d:IsA("Accessory") then
+				local hh = d:FindFirstChild("Handle")
+				if hh and hh:IsA("BasePart") and (hh.Transparency or 0) > 0.5 then accHidden = true end
+			elseif d:IsA("BasePart") and not inSkip(d) then
+				local nm = d.Name
+				if nm == "Head" then headCount = headCount + 1 end
+				if expected[nm] then
+					present[nm] = true
+					if nm ~= "HumanoidRootPart" then
+						inf.sizes[nm] = d.Size
+						if (d.Transparency or 0) > 0.25 then hidden[nm] = true end
+					end
+				elseif nm ~= "Handle" and not PROPS[nm] then
+					if STRONG[nm] or nm == "Part"
+						or string.sub(nm, 1, 5) == "Third"
+						or string.find(nm, "Stretch", 1, true) ~= nil then
 						addSig(inf, "extra:" .. nm)
+					else
+						inf.unknown[nm] = true
+						addSig(inf, "estranha:" .. nm)
 					end
 				end
 			end
 		end
-		checkChildren(body)
-		if body ~= m then checkChildren(m) end
-
-		local okD, desc = pcall(function() return m:GetDescendants() end)
-		if okD and type(desc) == "table" then
-			for _, d in ipairs(desc) do
-				if d:IsA("BasePart") or d:IsA("Model") then
-					local nm = d.Name
-					if STRONG[nm] or string.sub(nm, 1, 5) == "Third" then
-						addSig(inf, "part:" .. nm)
-					elseif d:IsA("BasePart") and nm == "Part" then
-						local par = d.Parent
-						if par == body or (par and par:IsA("BasePart") and STD[par.Name]) then
-							addSig(inf, "part:Part")
-						end
-					end
-				end
+		if accHidden then addSig(inf, "acessorio:oculto") end
+		if headCount > 1 then addSig(inf, "dup:Head") end
+		for nm in pairs(expected) do
+			if not present[nm] then
+				addSig(inf, "falta:" .. nm)
+			elseif hidden[nm] then
+				addSig(inf, "sumiu:" .. nm)
 			end
 		end
 
@@ -9710,29 +9805,50 @@ end)()
 		if head then
 			local face = head:FindFirstChild("face")
 			if face and (face:IsA("Decal") or face:IsA("Texture")) then
-				local tex = face.Texture
-				if tex == "" then addSig(inf, "faceless")
-				elseif faces and faces[tex] then addSig(inf, "face") end
+				local tex = face.Texture or ""
+				inf.faceTex = tex
+				if tex == "" then
+					addSig(inf, "rosto:vazio")
+				elseif (face.Transparency or 0) > 0.6 then
+					addSig(inf, "rosto:oculto")
+				elseif faces then
+					if faces.anom[tex] then addSig(inf, "rosto:anom")
+					elseif not faces.neutral[tex] then addSig(inf, "rosto:estranho") end
+				end
 			end
 		end
 
-		local tors = body:FindFirstChild("UpperTorso") or body:FindFirstChild("Torso")
-		if not (tors and tors:IsA("BasePart")) then tors = inf.root end
-		for _, pt in ipairs(body:GetChildren()) do
-			if pt:IsA("BasePart") and STD[pt.Name] and pt.Name ~= "HumanoidRootPart" then
-				inf.sizes[pt.Name] = pt.Size
-				if (pt.Transparency or 0) > 0.25 then addSig(inf, "fade:" .. pt.Name) end
+		local tors2 = inf.torso
+		if head and tors2 then
+			local roll = math.abs(head.CFrame.RightVector:Dot(tors2.CFrame.UpVector))
+			if roll > 0.85 then addSig(inf, "pose:roll") end
+			local fwdDot = head.CFrame.LookVector:Dot(tors2.CFrame.LookVector)
+			if fwdDot < -0.35 then addSig(inf, "pose:back") end
+			if (head.Position - tors2.Position).Magnitude > 2.3 then addSig(inf, "pose:far") end
+			local upY = tors2.CFrame.UpVector.Y
+			if upY < 0.78 and upY > -0.35 then addSig(inf, "pose:tilt") end
+			local low = body:FindFirstChild("LowerTorso")
+			if low and low:IsA("BasePart") then
+				if tors2.CFrame.LookVector:Dot(low.CFrame.LookVector) < -0.35 then addSig(inf, "pose:twist") end
+			end
+			for _, side in ipairs({ "Left", "Right" }) do
+				local upLeg = body:FindFirstChild(side .. "UpperLeg")
+				local loLeg = body:FindFirstChild(side .. "LowerLeg")
+				if upLeg and loLeg and upLeg:IsA("BasePart") and loLeg:IsA("BasePart") then
+					if upLeg.CFrame.LookVector:Dot(loLeg.CFrame.LookVector) < -0.5 then addSig(inf, "pose:joelho") end
+				end
 			end
 		end
+		if inf.root and inf.root.CFrame.UpVector.Y < 0.35 then addSig(inf, "pose:flip") end
 
-		if head and tors then
-			local roll = math.abs(head.CFrame.RightVector:Dot(tors.CFrame.UpVector))
-			if roll > 0.85 then addSig(inf, "head-roll") end
-			local fwdDot = head.CFrame.LookVector:Dot(tors.CFrame.LookVector)
-			if fwdDot < -0.35 then addSig(inf, "head-back") end
-			if (head.Position - tors.Position).Magnitude > 2.2 then addSig(inf, "head-far") end
+		if tors2 then
+			pcall(function()
+				local c = tors2.Color
+				if (c.R + c.G + c.B) < 0.30 then addSig(inf, "cor:escuro") end
+				if tors2.Material == Enum.Material.Slate then addSig(inf, "material:pedra") end
+				if tors2.Material == Enum.Material.Neon then addSig(inf, "material:neon") end
+			end)
 		end
-		if inf.root and inf.root.CFrame.UpVector.Y < 0.35 then addSig(inf, "flipped") end
 
 		pcall(function()
 			for _, obj in ipairs({ m, body }) do
@@ -9750,6 +9866,16 @@ end)()
 				end
 			end
 		end)
+
+		local okN, idle = pcall(function() return string.match(m.Name, "^Passenger_(.+)$") end)
+		if okN and type(idle) == "string" and IDLE_PROPS[idle] then
+			for _, pn in ipairs(IDLE_PROPS[idle]) do
+				local okP, has = pcall(function() return m:FindFirstChild(pn, true) ~= nil end)
+				if okP and not has then addSig(inf, "prop:" .. pn) end
+			end
+		end
+
+		if now then dynCheck(inf, now) end
 		return inf
 	end
 
@@ -9824,7 +9950,7 @@ end)()
 						local b = md.size
 						if b.X > 0 and b.Y > 0 and b.Z > 0 then
 							local rx, ry, rz = sz.X / b.X, sz.Y / b.Y, sz.Z / b.Z
-							if rx > 1.35 or ry > 1.35 or rz > 1.35 or rx < 0.72 or ry < 0.72 or rz < 0.72 then
+							if rx > 1.3 or ry > 1.3 or rz > 1.3 or rx < 0.75 or ry < 0.75 or rz < 0.75 then
 								addSig(inf, "size:" .. nm)
 							end
 						end
@@ -9837,6 +9963,7 @@ end)()
 				end
 			end
 		end
+		-- altura: mediana dos passageiros do mesmo grupo (Pai) quando ha 3+
 		local byParent = {}
 		for _, inf in ipairs(infos) do
 			local par = inf.model.Parent
@@ -9849,15 +9976,48 @@ end)()
 		for _, g in pairs(byParent) do
 			if #g >= 3 then
 				local ys = {}
-				for _, inf in ipairs(g) do if inf.root then ys[#ys + 1] = inf.root.Position.Y end end
+				for _, inf in ipairs(g) do
+					local base = inf.root or inf.torso
+					if base then ys[#ys + 1] = base.Position.Y end
+				end
 				local med = median(ys)
 				if med then
 					for _, inf in ipairs(g) do
-						if inf.root and math.abs(inf.root.Position.Y - med) > 1.0 then addSig(inf, "vert") end
+						local base = inf.root or inf.torso
+						if base and math.abs(base.Position.Y - med) > 0.9 then addSig(inf, "vert") end
 					end
 				end
 			end
 		end
+		-- distancia ao assento mais proximo (PassengerSeat): Sinking/Floating/
+		-- NightWatch/NightStand/Event_* movem o rig inteiro
+		local okS, seats = pcall(function() return CS:GetTagged("PassengerSeat") end)
+		if okS and type(seats) == "table" and #seats > 0 then
+			local minD = nil
+			for _, inf in ipairs(infos) do
+				local base = inf.root or inf.torso
+				if base then
+					local p = base.Position
+					local best = nil
+					for _, s in ipairs(seats) do
+						if s:IsA("BasePart") then
+							local d = (s.Position - p).Magnitude
+							if not best or d < best then best = d end
+						end
+					end
+					if best then
+						inf.seatD = best
+						if not minD or best < minD then minD = best end
+					end
+				end
+			end
+			if minD then
+				for _, inf in ipairs(infos) do
+					if inf.seatD and inf.seatD > minD + 0.8 then addSig(inf, "assento:longe") end
+				end
+			end
+		end
+		-- tokens que aparecem em metade ou mais dos passageiros sao coisa normal
 		local nAll = #infos
 		if nAll >= 2 then
 			local counts = {}
@@ -9878,11 +10038,12 @@ end)()
 		end
 	end
 
-	local function evaluate()
+	local function evaluate(now)
+		now = now or os.clock()
 		local list, cab = collect()
 		local infos = {}
 		for _, m in ipairs(list) do
-			local ok, inf = pcall(scanInfo, m)
+			local ok, inf = pcall(scanInfo, m, now)
 			if ok and inf then
 				inf.flight = flightKey(m)
 				infos[#infos + 1] = inf
@@ -9904,11 +10065,13 @@ end)()
 			elseif blocked or inf.dead then
 				G13.score[m] = 0
 			elseif inf.sig then
-				local s = (G13.score[m] or 0) + 1
+				local s = math.min(3, (G13.score[m] or 0) + 1)
 				G13.score[m] = s
 				if s >= 2 then anom = true end
 			else
-				G13.score[m] = 0
+				local s = math.max(0, (G13.score[m] or 0) - 1)
+				G13.score[m] = s
+				if s >= 2 then anom = true end
 			end
 			inf.anom = anom
 			inf.confirmed = confirmed
@@ -9937,6 +10100,7 @@ end)()
 		G13.known = setmetatable({}, { __mode = "k" })
 		G13.human = setmetatable({}, { __mode = "k" })
 		G13.score = setmetatable({}, { __mode = "k" })
+		G13.hist = setmetatable({}, { __mode = "k" })
 		G13.stats = nil
 		G13.scan.fail = 0
 		G13.scan.supported = false
@@ -10165,14 +10329,15 @@ end)()
 			G13.status = ""
 			return
 		end
-		local infos, cab = evaluate()
+		local now = os.clock()
+		local infos, cab = evaluate(now)
 		local auto = Config.G13Anom.AutoScan ~= false
 		local charges = (tonumber(PLAYER:GetAttribute("ScannerCharges")) or 0) + (tonumber(PLAYER:GetAttribute("ScansOwned")) or 0)
-		local scanPrimary = auto and (not G13.scan.unsupported) and canScanNow() and (charges > 0 or G13.scan.supported)
+		local scanning = auto and (not G13.scan.unsupported) and canScanNow() and charges > 0
 		local keep = {}
 		local n = 0
 		for _, info in ipairs(infos) do
-			local mark = scanPrimary and info.confirmed or ((not scanPrimary) and info.anom)
+			local mark = info.anom or (scanning and info.confirmed)
 			if mark and info.model.Parent then
 				keep[info.model] = true
 				n = n + 1
@@ -10183,9 +10348,11 @@ end)()
 			if not keep[m] or m.Parent == nil then clearOne(m) end
 		end
 		G13.count = n
-		if n > 0 then
+		if G13.flash and now < (G13.flashT or 0) then
+			G13.status = G13.flash
+		elseif n > 0 then
 			G13.status = string.format("anomalia detectada: %d", n)
-		elseif scanPrimary and cab then
+		elseif scanning and cab then
 			local done = 0
 			for _, info in ipairs(infos) do
 				if G13.known[info.model] or G13.human[info.model] or info.dead then done = done + 1 end
@@ -10196,10 +10363,10 @@ end)()
 				G13.status = string.format("escaneando cabine: %d/%d", done, #infos)
 			end
 		elseif cab then
-			if auto and G13.scan.unsupported then
-				G13.status = string.format("passageiros na cabine: %d | auto-scan indisponivel, usando dicas", #infos)
+			if auto and charges <= 0 then
+				G13.status = string.format("passageiros na cabine: %d | dicas (sem carga de scan)", #infos)
 			else
-				G13.status = string.format("passageiros na cabine: %d | analisando", #infos)
+				G13.status = string.format("passageiros na cabine: %d | dicas", #infos)
 			end
 		else
 			G13.status = "aguardando voo"
@@ -10255,6 +10422,51 @@ end)()
 		end
 	end
 
+	local function dumpInfo(info)
+		local out = {}
+		local m = info.model
+		out[#out + 1] = string.format("--- %s | sig=%s | anom=%s | body=%s", tostring(m.Name), tostring(info.sig), tostring(info.anom), info.body ~= m and tostring(info.body.Name) or "self")
+		local okA, attrs = pcall(function() return m:GetAttributes() end)
+		if okA and type(attrs) == "table" then
+			for k, v in pairs(attrs) do out[#out + 1] = "  attr " .. tostring(k) .. "=" .. tostring(v) end
+		end
+		local okD, desc = pcall(function() return m:GetDescendants() end)
+		if okD and type(desc) == "table" then
+			for _, d in ipairs(desc) do
+				if d:IsA("BasePart") then
+					local s = d.Size
+					local c = d.Color
+					out[#out + 1] = string.format("  part %s (%s) size=%.2f,%.2f,%.2f tr=%.2f mat=%s col=%.2f,%.2f,%.2f pos=%.1f,%.1f,%.1f", tostring(d.Name), tostring(d.ClassName), s.X, s.Y, s.Z, d.Transparency or 0, tostring(d.Material), c.R, c.G, c.B, d.Position.X, d.Position.Y, d.Position.Z)
+				elseif d:IsA("Decal") then
+					out[#out + 1] = string.format("  decal %s tex=%s tr=%.2f", tostring(d.Name), tostring(d.Texture), d.Transparency or 0)
+				elseif d:IsA("Accessory") then
+					out[#out + 1] = "  accessory " .. tostring(d.Name)
+				elseif d:IsA("Model") then
+					out[#out + 1] = "  model " .. tostring(d.Name)
+				end
+			end
+		end
+		return table.concat(out, "\n")
+	end
+
+	function G13.dump()
+		local infos, cab = evaluate()
+		local lines = {}
+		lines[#lines + 1] = "=== NyxHub G13 cabine dump ==="
+		lines[#lines + 1] = "place=" .. tostring(game.PlaceId) .. " version=" .. tostring(game.PlaceVersion)
+		lines[#lines + 1] = "RoundId=" .. tostring(PLAYER:GetAttribute("RoundId")) .. " Phase=" .. tostring(PLAYER:GetAttribute("RoundPhase")) .. " Cabin=" .. tostring(PLAYER:GetAttribute("RoundCabin")) .. " Out=" .. tostring(PLAYER:GetAttribute("RoundOut"))
+		lines[#lines + 1] = "ScannerCharges=" .. tostring(PLAYER:GetAttribute("ScannerCharges")) .. " ScansOwned=" .. tostring(PLAYER:GetAttribute("ScansOwned"))
+		lines[#lines + 1] = "cab=" .. tostring(cab and cab:GetFullName() or "nil") .. " passageiros=" .. tostring(#infos)
+		for _, info in ipairs(infos) do lines[#lines + 1] = dumpInfo(info) end
+		local txt = table.concat(lines, "\n")
+		local okW = false
+		if type(writefile) == "function" then okW = pcall(writefile, "NyxHub_g13_cabine.txt", txt) end
+		pcall(function() print(txt) end)
+		G13.flash = "dump salvo: " .. (okW and "NyxHub_g13_cabine.txt" or "console")
+		G13.flashT = os.clock() + 8
+		return txt
+	end
+
 	function G13.shutdown()
 		G13.dead = true
 		for i = 1, #G13.conns do
@@ -10265,6 +10477,7 @@ end)()
 		G13.known = setmetatable({}, { __mode = "k" })
 		G13.human = setmetatable({}, { __mode = "k" })
 		G13.score = setmetatable({}, { __mode = "k" })
+		G13.hist = setmetatable({}, { __mode = "k" })
 	end
 
 	task.spawn(function()
@@ -13247,7 +13460,7 @@ end)()
 			if g and g.clearAll then pcall(g.clearAll) end
 		end
 	end)
-	toggle(PageAnom, "Auto-scan (confirma anomalia pelo servidor)", Config.G13Anom.AutoScan ~= false, function(v)
+	toggle(PageAnom, "Auto-scan (servidor confirma; so roda com carga de scan)", Config.G13Anom.AutoScan ~= false, function(v)
 		Config.G13Anom.AutoScan = v
 	end)
 	local status = new("TextLabel", {
@@ -13265,16 +13478,36 @@ end)()
 		while status.Parent do
 			local g = rawget(_G, "__NyxG13")
 			local txt = ""
-			if Config.G13Anom and Config.G13Anom.Enabled == true and g and type(g.status) == "string" then txt = g.status end
+			if g and type(g.status) == "string" then txt = g.status end
 			if status.Text ~= txt then status.Text = txt end
 			task.wait(0.25)
 		end
 	end)
+	local dumpBtn = new("TextButton", {
+		Parent = PageAnom,
+		Size = UDim2.new(1, 0, 0, ROW_H),
+		BackgroundColor3 = T.elem,
+		BorderSizePixel = 0,
+		Text = "Dump da cabine (grava NyxHub_g13_cabine.txt)",
+		Font = FONT,
+		TextSize = 13,
+		TextColor3 = T.text,
+		AutoButtonColor = false,
+		LayoutOrder = nextOrder(PageAnom),
+	})
+	corner(dumpBtn, 7)
+	strokeOf(dumpBtn, T.elemStroke, 1)
+	dumpBtn.MouseButton1Click:Connect(function()
+		local g = rawget(_G, "__NyxG13")
+		if not (g and type(g.dump) == "function") then return end
+		local ok = pcall(g.dump)
+		dumpBtn.Text = ok and "Dump salvo: NyxHub_g13_cabine.txt" or "Dump falhou"
+	end)
 	new("TextLabel", {
 		Parent = PageAnom,
 		BackgroundTransparency = 1,
-		Size = UDim2.new(1, 0, 0, 70),
-		Text = "Mostra so a cabine atual (RoundId + Origin). Metodo principal: auto-scan manda ScanStart/ScanFinish do scanner em cada passageiro da cabine e o servidor responde ScanResult (isAnomaly), confirmando quem e a anomalia; para no primeiro confirmado (gasta 1 carga por testado). Se o auto-scan nao funcionar, usa dicas estritas: atributos de tipo de anomalia, rosto Mangled/NoMouth/ThreeEyes/Smile/vazio, corpo transparente, extra Third/StretchedNeck/SecondHead/HeldHead/Echo/Afterimage/Torn/Part, tamanho fora do majoritario, cabeca muito virada/entortada/afastada, corpo de cabeca pra baixo, direcao/altura fora da cabine. Morto/caido nunca recebe dica; humano confirmado bloqueia dicas. Marca com contorno vermelho AlwaysOnTop + texto ANOMALIA.",
+		Size = UDim2.new(1, 0, 0, 118),
+		Text = "Funciona com 0 carga de scan: o ESP marca pelas dicas antes de matar. Dicas: pecas de anomalia (Third*/StretchedNeck/SecondHead/HeldHead/Echo/Torn/Afterimage/Part solto/clone do rig), corpo sumindo ou faltando, rosto fora do neutro (Mangled/ThreeEyes/NoMouth/Smile/vazio), cabeca virada/torta/longe, tronco girado/inclinado, joelho ao contrario, cor/material, movimento (giro/oscilacao/escala/rosto trocando), tamanho/altura/assento fora dos outros passageiros, prop do idle faltando e atributos de anomalia. Precisa de 2 leituras seguidas (~0,4s) pra marcar; morto/caido nunca marca; humano confirmado bloqueia. Auto-scan so roda se tiver ScannerCharges/ScansOwned > 0. Se nao marcar, aperta o dump e manda o NyxHub_g13_cabine.txt.",
 		Font = FONT,
 		TextSize = 11,
 		TextColor3 = T.muted,
@@ -13398,7 +13631,7 @@ end)()
 end)()
 
 -- abas dividem a largura toda por igual (sem espaco sobrando na direita)
-do
+;(function()
 	local n = #tabs
 	if n > 0 then
 		-- o UIListLayout/UIPadding ja desconta o padding lateral do espaco util;
@@ -13409,6 +13642,6 @@ do
 			if n >= 5 then t.btn.TextSize = 12 end
 		end
 	end
-end
+end)()
 
 selectTab(tabs[1])
