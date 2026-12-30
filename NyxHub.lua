@@ -9413,6 +9413,15 @@ end)()
 --     - comparacao: tamanho fora do majoritario, altura fora do grupo,
 --       distancia do assento diferente, peca com nome estranho unico;
 --     - atributos com nome/valor de anomalia; prop do idle faltando.
+--     - atributos de PROP que o proprio cliente do jogo le (Phones):
+--       FrontCamera, ScrollRate, Stuck = kind Phone (FrontCamera, Doomscroll,
+--       StuckFeed) mesmo sem nenhuma parte mudar.
+--     - decal/texture diferente do template do idle ou mudando entre ticks;
+--       Sound novo dentro do passageiro (Earworm/Unplugged/Telltale...).
+--   VERDADE DO SERVIDOR (RemoteEvent EventNotice, mesma fonte do cliente):
+--     - "Gut" com Model = anomalia; "Beam" do Parasite {from,to} = hospedeiro
+--       novo (marca o "to", libera o "from"); "Start" = nome do evento no
+--       status; "DontShoot" = rodada sem anomalia -> ESP nao marca ninguem.
 --   Passageiro morto/caido (Down ou Health<=0) nunca recebe dica.
 --   Humano confirmado (scan/tiro "Human") bloqueia dicas; "Anomaly" confirma.
 --   Cabine atual = mesma logica do jogo: Flight_<RoundId> + Origin.
@@ -9457,6 +9466,10 @@ end)()
 		["Notebook.Page"] = true,
 		["Notebook.UsedSheets"] = true,
 	}
+	-- attrs que o controller Phones do cliente le no model Phone (prop):
+	-- o servidor so seta nos kinds correspondentes (FrontCamera, Doomscroll
+	-- = ScrollRate, StuckFeed = Stuck). Pista forte em qualquer descendente.
+	local STRONG_ATTR = { FrontCamera = true, ScrollRate = true, Stuck = true }
 	local STRONG = {
 		StretchedNeck = true, SecondHead = true, HeldHead = true, HeldHair = true,
 		Echo = true, Afterimage = true, Torn = true, Mask = true, Tee = true,
@@ -9719,6 +9732,15 @@ end)()
 						if n2 > 0 then ref.props[c.Name] = pp end
 					end
 				end
+				ref.decals = {}
+				ref.sounds = {}
+				for _, d in ipairs(rig:GetDescendants()) do
+					if (d:IsA("Decal") or d:IsA("Texture")) and d.Parent and d.Name ~= "face" then
+						ref.decals[tostring(d.Parent.Name) .. "/" .. tostring(d.Name)] = tostring(d.Texture or "")
+					elseif d:IsA("Sound") then
+						ref.sounds[tostring(d.Name)] = true
+					end
+				end
 				return
 			end
 			-- idle sem rig no Index (SafetyCard, Coffee, EyeMask...): corpo = R15
@@ -9844,10 +9866,19 @@ end)()
 		local msz = mesh and mesh.Scale or nil
 		local hand = inf.hand
 		local handLook = hand and hand.CFrame.LookVector or nil
+		local dtex = {}
+		pcall(function()
+			for _, d in ipairs(m:GetDescendants()) do
+				if (d:IsA("Decal") or d:IsA("Texture")) and d.Name ~= "face" then
+					dtex[#dtex + 1] = tostring(d.Texture or "")
+				end
+			end
+		end)
 		local sample = {
 			t = now, tpos = tcf.Position, tlook = tcf.LookVector,
 			hpos = hcf.Position, hlook = hcf.LookVector, hsz = head.Size,
 			msz = msz, hand = handLook, face = inf.faceTex,
+			dtex = table.concat(dtex, "|"),
 		}
 		local h = G13.hist[m]
 		if not h then
@@ -9865,7 +9896,7 @@ end)()
 		while #list > 1 and (now - list[1].t) > 1.0 do table.remove(list, 1) end
 		if not prev then return end
 		local function dot(a, b) return a.X * b.X + a.Y * b.Y + a.Z * b.Z end
-		local hitRot, hitPos, hitHRot, hitHPos, hitSz, hitMesh, hitFace = false, false, false, false, false, false, false
+		local hitRot, hitPos, hitHRot, hitHPos, hitSz, hitMesh, hitFace, hitTex = false, false, false, false, false, false, false, false
 		do
 			local o = prev
 			-- so par consecutivo (~0.2s): 1 tranco de loop de animacao da 1 tick
@@ -9886,6 +9917,7 @@ end)()
 				if dm > 0.04 * math.max(o.msz.X, o.msz.Y, o.msz.Z, 0.01) then hitMesh = true end
 			end
 			if sample.face and o.face and sample.face ~= o.face then hitFace = true end
+			if sample.dtex ~= o.dtex then hitTex = true end
 		end
 		if hitRot then addSig(inf, "mov:rot") end
 		if hitPos then addSig(inf, "mov:pos") end
@@ -9894,6 +9926,7 @@ end)()
 		if hitSz then addSig(inf, "mov:escala") end
 		if hitMesh then addSig(inf, "mov:mesh") end
 		if hitFace then addSig(inf, "mov:rosto") end
+		if hitTex then addSig(inf, "mov:textura") end
 	end
 
 	local function scanInfo(m, now)
@@ -10110,6 +10143,21 @@ end)()
 				end
 			end
 		end
+		-- decal/texture e Sound comparados com o template do idle (rig)
+		if tpl and tpl.decals then
+			for _, d in ipairs(desc) do
+				if (d:IsA("Decal") or d:IsA("Texture")) and d.Name ~= "face" and d.Parent then
+					local key = tostring(d.Parent.Name) .. "/" .. tostring(d.Name)
+					local rt = tpl.decals[key]
+					if rt and rt ~= "" then
+						local lt = tostring(d.Texture or "")
+						if lt ~= rt then addSig(inf, "pdec:" .. key) end
+					end
+				elseif d:IsA("Sound") and tpl.sounds and not tpl.sounds[tostring(d.Name)] then
+					addSig(inf, "som:" .. tostring(d.Name))
+				end
+			end
+		end
 		if inf.root and inf.root.CFrame.UpVector.Y < 0.35 then addSig(inf, "pose:flip") end
 
 		if tors2 then
@@ -10124,22 +10172,38 @@ end)()
 
 		pcall(function()
 			-- attrs normais do passageiro: qualquer outro nome (Lift, Letter...)
-			-- e pista de kind do servidor
-			local ATTR_OK = { AisleSide = true, Idle = true, Seat = true, TrustSpeaker = true, NoHaunt = true, Down = true }
-			for _, obj in ipairs({ m, body }) do
+			-- e pista de kind do servidor. No model/body, nome desconhecido = dica.
+			-- Em descendente (prop etc.), so nome forte (STRONG_ATTR/KINDS/
+			-- "anomal") vira dica; o resto fica em pattr (info, nao pontua).
+			local ATTR_OK = { AisleSide = true, Idle = true, Seat = true, TrustSpeaker = true, NoHaunt = true, Down = true, Crawler = true }
+			local function scanAttrs(obj, deep)
 				local attrs = obj:GetAttributes()
 				for k, v in pairs(attrs) do
 					local ks = type(k) == "string" and k or ""
 					local kl = string.lower(ks)
-					if string.find(kl, "anomal", 1, true) then
-						if v ~= nil and v ~= false and v ~= 0 and v ~= "" then addSig(inf, "attr") end
-					elseif type(v) == "string" then
-						if KINDS[v] or string.find(string.lower(v), "anomal", 1, true) then addSig(inf, "attr") end
-					elseif KINDS[ks] and v ~= nil and v ~= false and v ~= 0 and v ~= "" then
-						addSig(inf, "attr")
-					elseif not ATTR_OK[ks] and v ~= nil then
-						addSig(inf, "attr:" .. ks)
+					if v ~= nil and v ~= false and v ~= 0 and v ~= "" and ks ~= "" then
+						if string.find(kl, "anomal", 1, true) then
+							addSig(inf, "attr")
+						elseif type(v) == "string" then
+							if KINDS[v] or string.find(string.lower(v), "anomal", 1, true) then addSig(inf, "attr") end
+						elseif KINDS[ks] or STRONG_ATTR[ks] then
+							addSig(inf, "attr:" .. ks)
+						elseif not ATTR_OK[ks] then
+							if deep then
+								local s = tostring(obj.Name) .. "." .. ks .. "=" .. tostring(v)
+								inf.pattr = inf.pattr and (inf.pattr .. ";" .. s) or s
+							else
+								addSig(inf, "attr:" .. ks)
+							end
+						end
 					end
+				end
+			end
+			scanAttrs(m, false)
+			if body ~= m then scanAttrs(body, false) end
+			for _, d in ipairs(desc) do
+				if d ~= m and d ~= body and (d:IsA("Model") or d:IsA("Folder") or d:IsA("BasePart")) then
+					scanAttrs(d, true)
 				end
 			end
 		end)
@@ -10388,6 +10452,7 @@ end)()
 				G13.score[m] = s
 				if s >= 2 then anom = true end
 			end
+			if G13.noShoot then anom = false end
 			inf.anom = anom
 			inf.confirmed = confirmed
 			if inf.sig then
@@ -10432,6 +10497,9 @@ end)()
 		G13.track = setmetatable({}, { __mode = "k" })
 		G13.seen = setmetatable({}, { __mode = "k" })
 		G13.stats = nil
+		G13.event = nil
+		G13.noShoot = nil
+		G13.parasiteHost = nil
 		G13.scan.fail = 0
 		local rv0 = PLAYER:GetAttribute("RoundReveal")
 		if typeof(rv0) == "string" then G13.lastReveal = rv0 end
@@ -10709,6 +10777,33 @@ end)()
 		else
 			G13.status = "aguardando voo"
 		end
+		if G13.noShoot then
+			G13.status = "EVENTO DONT SHOOT: nao atire (sem anomalia)"
+		elseif G13.event and not (G13.flash and now < (G13.flashT or 0)) then
+			G13.status = "[" .. tostring(G13.event) .. "] " .. G13.status
+		end
+	end
+
+	local function markServerAnom(m, why)
+		if not (typeof(m) == "Instance" and m:IsA("Model") and isPassengerModel(m)) then return end
+		if G13.noShoot then return end
+		G13.human[m] = nil
+		G13.known[m] = true
+		logLine("servidor " .. tostring(m.Name) .. " " .. tostring(why))
+	end
+
+	local function eventSub(name)
+		local ok, s = pcall(function()
+			local shared = ReplicatedStorage:FindFirstChild("Shared")
+			local ec = shared and shared:FindFirstChild("EventConfig")
+			if not ec then return nil end
+			local m = require(ec)
+			local e = type(m) == "table" and type(m.byName) == "table" and m.byName[name]
+			if e then return tostring(e.display or name) .. ": " .. tostring(e.sub or "") end
+			return nil
+		end)
+		if ok and type(s) == "string" then return s end
+		return name
 	end
 
 	local function bind()
@@ -10717,8 +10812,39 @@ end)()
 		if not rem then return end
 		local sr = rem:FindFirstChild("ScanResult")
 		local rs = rem:FindFirstChild("RevolverShot")
-		if not (sr or rs) then return end
+		local en = rem:FindFirstChild("EventNotice")
+		if not (sr or rs or en) then return end
 		G13.bound = true
+		if en then
+			-- mesma fonte que o cliente usa: eventos do servidor
+			-- Gut(payload=Model)=anomalia; Beam do Parasite {from,to}=pulou
+			-- pro "to" (from vira humano); Start=DontShoot trava o ESP.
+			G13.conns[#G13.conns + 1] = en.OnClientEvent:Connect(function(kind, name, payload)
+				pcall(function()
+					if kind == "Start" and type(name) == "string" then
+						G13.event = name
+						if name == "DontShoot" then G13.noShoot = true end
+						G13.flash = "EVENTO " .. eventSub(name)
+						G13.flashT = os.clock() + 7
+						logLine("evento " .. name)
+					elseif kind == "Gut" and typeof(payload) == "Instance" and payload:IsA("Model") then
+						markServerAnom(payload, "evento:Gut")
+					elseif kind == "Beam" and name == "Parasite" and type(payload) == "table" then
+						local from, to = payload.from, payload.to
+						if typeof(from) == "Instance" and from:IsA("Model") and from ~= to and isPassengerModel(from) then
+							G13.known[from] = nil
+							G13.human[from] = true
+							if G13.parasiteHost == from then G13.parasiteHost = nil end
+							clearOne(from)
+						end
+						if typeof(to) == "Instance" and to:IsA("Model") and isPassengerModel(to) then
+							G13.parasiteHost = to
+							markServerAnom(to, "evento:Parasite")
+						end
+					end
+				end)
+			end)
+		end
 		if sr then
 			G13.conns[#G13.conns + 1] = sr.OnClientEvent:Connect(function(target, isAnom)
 				G13.scan.lastResultAt = os.clock()
@@ -10770,6 +10896,7 @@ end)()
 		if info.seatOff then out[#out + 1] = string.format("  seatOff=%.2f", info.seatOff) end
 		if info.removed then out[#out + 1] = "  cortado(>=metade)=" .. tostring(info.removed) end
 		if info.pextra then out[#out + 1] = "  pextra(ok)=" .. tostring(info.pextra) end
+		if info.pattr then out[#out + 1] = "  pattr=" .. tostring(info.pattr) end
 		if info.rawSig and info.rawSig ~= (info.sig or "") then out[#out + 1] = "  bruto=" .. tostring(info.rawSig) end
 		local sn = G13.seen[m]
 		if sn then
@@ -10785,6 +10912,12 @@ end)()
 		local okD, desc = pcall(function() return m:GetDescendants() end)
 		if okD and type(desc) == "table" then
 			for _, d in ipairs(desc) do
+				if d:IsA("Model") and d ~= m then
+					local okP, pat = pcall(function() return d:GetAttributes() end)
+					if okP and type(pat) == "table" then
+						for k, v in pairs(pat) do out[#out + 1] = "  pattr " .. tostring(d.Name) .. "." .. tostring(k) .. "=" .. tostring(v) end
+					end
+				end
 				if d:IsA("BasePart") then
 					local s = d.Size
 					local c = d.Color
@@ -10831,6 +10964,7 @@ end)()
 		lines[#lines + 1] = "place=" .. tostring(game.PlaceId) .. " version=" .. tostring(game.PlaceVersion)
 		lines[#lines + 1] = "RoundId=" .. tostring(PLAYER:GetAttribute("RoundId")) .. " Phase=" .. tostring(PLAYER:GetAttribute("RoundPhase")) .. " Cabin=" .. tostring(PLAYER:GetAttribute("RoundCabin")) .. " Class=" .. tostring(PLAYER:GetAttribute("RoundClass")) .. " Section=" .. tostring(PLAYER:GetAttribute("RoundSection")) .. " Out=" .. tostring(PLAYER:GetAttribute("RoundOut"))
 		lines[#lines + 1] = "Mode=" .. tostring(PLAYER:GetAttribute("RoundMode")) .. " Ending=" .. tostring(PLAYER:GetAttribute("RoundEnding")) .. " Reveal=" .. tostring(PLAYER:GetAttribute("RoundReveal"))
+		lines[#lines + 1] = "Evento=" .. tostring(G13.event) .. " noShoot=" .. tostring(G13.noShoot) .. " perk=" .. tostring(PLAYER:GetAttribute("Perks"))
 		do
 			local okR, rn = pcall(function()
 				local assets = ReplicatedStorage:FindFirstChild("Assets")
