@@ -9855,9 +9855,11 @@ end)()
 			return
 		end
 		local list = h.list
-		local prev = nil
+		local prev, prev2 = nil, nil
 		for i = #list, 1, -1 do
-			if now - list[i].t >= 0.15 then prev = list[i]; break end
+			local age = now - list[i].t
+			if not prev and age >= 0.15 then prev = list[i] end
+			if age >= 0.35 then prev2 = list[i]; break end
 		end
 		list[#list + 1] = sample
 		while #list > 1 and (now - list[1].t) > 1.0 do table.remove(list, 1) end
@@ -9869,7 +9871,11 @@ end)()
 			-- so par consecutivo (~0.2s): 1 tranco de loop de animacao da 1 tick
 			-- (score 1, decai); oscilacao real (Shaking/BadDream/Rocking...) bate
 			-- em ticks seguidos e fecha score 2.
-			if 1 - dot(sample.tlook, o.tlook) > 0.08 then hitRot = true end
+			if 1 - dot(sample.tlook, o.tlook) > 0.010 then hitRot = true end
+			if not hitRot and prev2 and prev2 ~= o then
+				-- janela de ~0.4s: pega oscilacao lenta tipo Rocking (0.85s periodo)
+				if 1 - dot(sample.tlook, prev2.tlook) > 0.010 then hitRot = true end
+			end
 			if dist3(sample.tpos, o.tpos) > 0.10 then hitPos = true end
 			if 1 - dot(sample.hlook, o.hlook) > 0.12 then hitHRot = true end
 			if dist3(sample.hpos, o.hpos) > 0.12 then hitHPos = true end
@@ -10117,6 +10123,9 @@ end)()
 		end
 
 		pcall(function()
+			-- attrs normais do passageiro: qualquer outro nome (Lift, Letter...)
+			-- e pista de kind do servidor
+			local ATTR_OK = { AisleSide = true, Idle = true, Seat = true, TrustSpeaker = true, NoHaunt = true, Down = true }
 			for _, obj in ipairs({ m, body }) do
 				local attrs = obj:GetAttributes()
 				for k, v in pairs(attrs) do
@@ -10128,6 +10137,8 @@ end)()
 						if KINDS[v] or string.find(string.lower(v), "anomal", 1, true) then addSig(inf, "attr") end
 					elseif KINDS[ks] and v ~= nil and v ~= false and v ~= 0 and v ~= "" then
 						addSig(inf, "attr")
+					elseif not ATTR_OK[ks] and v ~= nil then
+						addSig(inf, "attr:" .. ks)
 					end
 				end
 			end
@@ -10208,7 +10219,7 @@ end)()
 		return G13.stats
 	end
 
-	local function analyze(infos, stats)
+	local function analyze(infos, stats, cab)
 		if stats then
 			for _, inf in ipairs(infos) do
 				for nm, sz in pairs(inf.sizes) do
@@ -10252,6 +10263,42 @@ end)()
 					for _, inf in ipairs(g) do
 						local base = inf.root or inf.torso
 						if base and math.abs(base.Position.Y - med) > 0.9 then addSig(inf, "vert") end
+					end
+				end
+			end
+		end
+		-- altura vs assento da cabine: Sinking/Floating/PopUp/NightStand/NightWatch
+		-- movem o rig inteiro e o check por comparacao (3+) nao pega com 2 passageiros
+		do
+			local cc = cab or (infos[1] and infos[1].model and infos[1].model.Parent)
+			if cc then
+				if G13.seatCab ~= cc then
+					G13.seatCab = cc
+					G13.seatMedY = nil
+					local ys = {}
+					local okd, dd = pcall(function() return cc:GetDescendants() end)
+					if okd and type(dd) == "table" then
+						for _, sd in ipairs(dd) do
+							if sd:IsA("BasePart") and string.find(string.lower(sd.Name), "seat", 1, true) then
+								ys[#ys + 1] = sd.Position.Y
+							end
+						end
+					end
+					if #ys >= 8 then
+						table.sort(ys)
+						local n = #ys
+						G13.seatMedY = (n % 2 == 1) and ys[(n + 1) / 2] or (ys[n / 2] + ys[n / 2 + 1]) / 2
+					end
+				end
+				local medS = G13.seatMedY
+				if medS then
+					for _, inf in ipairs(infos) do
+						local base = inf.root or inf.torso
+						if base then
+							local off = base.Position.Y - medS
+							inf.seatOff = off
+							if off > 0.30 or off < -1.40 then addSig(inf, "altura") end
+						end
 					end
 				end
 			end
@@ -10321,7 +10368,7 @@ end)()
 		for _, inf in ipairs(infos) do
 			inf.dead = inf.down == true or (inf.healthDead == true and stats and stats.healthUsable == true)
 		end
-		pcall(analyze, infos, stats)
+		pcall(analyze, infos, stats, cab)
 		for _, inf in ipairs(infos) do
 			local m = inf.model
 			local confirmed = G13.known[m] == true
@@ -10720,6 +10767,7 @@ end)()
 		local m = info.model
 		local tr = G13.track[m]
 		out[#out + 1] = string.format("--- %s | sig=%s | anom=%s | score=%s | lastSig=%s (dt=%.1fs) | body=%s | idle=%s tpl=%s", tostring(m.Name), tostring(info.sig), tostring(info.anom), tostring(G13.score[m]), tostring(tr and tr.sig or "nil"), tr and (os.clock() - tr.t) or -1, info.body ~= m and tostring(info.body.Name) or "self", tostring(info.idle), tostring(info.tpl))
+		if info.seatOff then out[#out + 1] = string.format("  seatOff=%.2f", info.seatOff) end
 		if info.removed then out[#out + 1] = "  cortado(>=metade)=" .. tostring(info.removed) end
 		if info.pextra then out[#out + 1] = "  pextra(ok)=" .. tostring(info.pextra) end
 		if info.rawSig and info.rawSig ~= (info.sig or "") then out[#out + 1] = "  bruto=" .. tostring(info.rawSig) end
