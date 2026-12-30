@@ -9703,24 +9703,66 @@ end)()
 			local rigs = index and index:FindFirstChild("Rigs")
 			local holder = rigs and rigs:FindFirstChild(idle)
 			local rig = holder and holder:FindFirstChild("Passenger")
-			if not (rig and rig:IsA("Model")) then return end
-			ref = { parts = {}, props = {} }
-			for _, c in ipairs(rig:GetChildren()) do
-				if c:IsA("BasePart") then
-					ref.parts[c.Name] = tplPart(c)
-				elseif c:IsA("Model") and c.Name ~= "Status" then
-					local pp, n2 = {}, 0
-					for _, d in ipairs(c:GetDescendants()) do
-						if d:IsA("BasePart") then
-							n2 = n2 + 1
-							pp[d.Name] = tplPart(d)
+			if rig and rig:IsA("Model") then
+				ref = { parts = {}, props = {}, fromRig = true }
+				for _, c in ipairs(rig:GetChildren()) do
+					if c:IsA("BasePart") then
+						ref.parts[c.Name] = tplPart(c)
+					elseif c:IsA("Model") and c.Name ~= "Status" then
+						local pp, n2 = {}, 0
+						for _, d in ipairs(c:GetDescendants()) do
+							if d:IsA("BasePart") then
+								n2 = n2 + 1
+								pp[d.Name] = tplPart(d)
+							end
 						end
+						if n2 > 0 then ref.props[c.Name] = pp end
 					end
-					if n2 > 0 then ref.props[c.Name] = pp end
 				end
+				return
+			end
+			-- idle sem rig no Index (SafetyCard, Coffee, EyeMask...): corpo = R15
+			-- padrao do SitIdle; props sao comparados contra Assets.Index.Props
+			local sit = rigs and rigs:FindFirstChild("SitIdle")
+			local body = sit and sit:FindFirstChild("Passenger")
+			if body and body:IsA("Model") then
+				ref = { parts = {}, props = {}, fromRig = false }
+				for _, c in ipairs(body:GetChildren()) do
+					if c:IsA("BasePart") then ref.parts[c.Name] = tplPart(c) end
+				end
+				if next(ref.parts) == nil then ref = nil end
 			end
 		end)
 		G13.tpl[idle] = ref or false
+		return ref
+	end
+
+	local function propTplOf(pn)
+		if type(G13.ptpl) ~= "table" then G13.ptpl = {} end
+		local hit = G13.ptpl[pn]
+		if hit ~= nil then
+			if hit then return hit end
+			return nil
+		end
+		local ref = nil
+		pcall(function()
+			local rs = ReplicatedStorage
+			local assets = rs:FindFirstChild("Assets")
+			local index = assets and assets:FindFirstChild("Index")
+			local props = index and index:FindFirstChild("Props")
+			local md = props and props:FindFirstChild(pn)
+			if md and md:IsA("Model") then
+				local pp, n2 = {}, 0
+				for _, d in ipairs(md:GetDescendants()) do
+					if d:IsA("BasePart") then
+						n2 = n2 + 1
+						pp[d.Name] = tplPart(d)
+					end
+				end
+				if n2 > 0 then ref = pp end
+			end
+		end)
+		G13.ptpl[pn] = ref or false
 		return ref
 	end
 
@@ -9732,6 +9774,48 @@ end)()
 
 	local function colDiff(c, r)
 		return (math.abs(c.R - r.R) + math.abs(c.G - r.G) + math.abs(c.B - r.B)) > 0.35
+	end
+
+	local function cmpProp(inf, m, pn, rpp)
+		local lm = m:FindFirstChild(pn)
+		if not (lm and (lm:IsA("Model") or lm:IsA("Folder"))) then
+			addSig(inf, "prop:" .. pn)
+			return
+		end
+		local live = {}
+		for _, d in ipairs(lm:GetDescendants()) do
+			if d:IsA("BasePart") then live[d.Name] = d end
+		end
+		for qn, rq in pairs(rpp) do
+			local ld = live[qn]
+			if not ld then
+				addSig(inf, "pmenos:" .. pn .. "." .. qn)
+			else
+				local s, b = ld.Size, rq.size
+				if sizeDiff(s, b) then
+					addSig(inf, string.format("ptam:%s.%s:%.2f,%.2f,%.2f", pn, qn, s.X, s.Y, s.Z))
+				end
+				local ltr = ld.Transparency or 0
+				if ltr > rq.tr + 0.25 then
+					addSig(inf, "psumiu:" .. pn .. "." .. qn .. string.format(":%.2f", ltr))
+				end
+				if ld.Material ~= rq.mat then addSig(inf, "pmat:" .. pn .. "." .. qn .. ":" .. tostring(ld.Material)) end
+				local c = ld.Color
+				if rq.col and colDiff(c, rq.col) then
+					addSig(inf, string.format("pcor:%s.%s:%d,%d,%d", pn, qn, math.floor(c.R * 99 + 0.5), math.floor(c.G * 99 + 0.5), math.floor(c.B * 99 + 0.5)))
+				end
+			end
+		end
+		for qn in pairs(live) do
+			if not rpp[qn] then
+				local key = pn .. "." .. qn
+				if PROP_OK_EXTRA[key] then
+					inf.pextra = inf.pextra and (inf.pextra .. "+" .. key) or key
+				else
+					addSig(inf, "pmais:" .. key)
+				end
+			end
+		end
 	end
 
 	local function isDownAttr(m, body)
@@ -9771,28 +9855,31 @@ end)()
 			return
 		end
 		local list = h.list
+		local prev = nil
+		for i = #list, 1, -1 do
+			if now - list[i].t >= 0.15 then prev = list[i]; break end
+		end
 		list[#list + 1] = sample
 		while #list > 1 and (now - list[1].t) > 1.0 do table.remove(list, 1) end
-		if #list < 2 then return end
+		if not prev then return end
 		local function dot(a, b) return a.X * b.X + a.Y * b.Y + a.Z * b.Z end
 		local hitRot, hitPos, hitHRot, hitHPos, hitSz, hitMesh, hitFace = false, false, false, false, false, false, false
-		for i = 1, #list - 1 do
-			local o = list[i]
-			if now - o.t >= 0.18 then
-				-- limiares altos: idle normal mexe cabeca/maos/balanco; so pega
-				-- movimento impossivel pra idle (Spinner, girar tronco, pulo grande)
-				if 1 - dot(sample.tlook, o.tlook) > 0.30 then hitRot = true end
-				if dist3(sample.tpos, o.tpos) > 0.35 then hitPos = true end
-				if 1 - dot(sample.hlook, o.hlook) > 0.50 then hitHRot = true end
-				if dist3(sample.hpos, o.hpos) > 0.50 then hitHPos = true end
-				local dh = dist3(sample.hsz, o.hsz)
-				if dh > 0.08 * math.max(o.hsz.X, o.hsz.Y, o.hsz.Z, 0.01) then hitSz = true end
-				if sample.msz and o.msz then
-					local dm = dist3(sample.msz, o.msz)
-					if dm > 0.06 * math.max(o.msz.X, o.msz.Y, o.msz.Z, 0.01) then hitMesh = true end
-				end
-				if sample.face and o.face and sample.face ~= o.face then hitFace = true end
+		do
+			local o = prev
+			-- so par consecutivo (~0.2s): 1 tranco de loop de animacao da 1 tick
+			-- (score 1, decai); oscilacao real (Shaking/BadDream/Rocking...) bate
+			-- em ticks seguidos e fecha score 2.
+			if 1 - dot(sample.tlook, o.tlook) > 0.08 then hitRot = true end
+			if dist3(sample.tpos, o.tpos) > 0.10 then hitPos = true end
+			if 1 - dot(sample.hlook, o.hlook) > 0.12 then hitHRot = true end
+			if dist3(sample.hpos, o.hpos) > 0.12 then hitHPos = true end
+			local dh = dist3(sample.hsz, o.hsz)
+			if dh > 0.05 * math.max(o.hsz.X, o.hsz.Y, o.hsz.Z, 0.01) then hitSz = true end
+			if sample.msz and o.msz then
+				local dm = dist3(sample.msz, o.msz)
+				if dm > 0.04 * math.max(o.msz.X, o.msz.Y, o.msz.Z, 0.01) then hitMesh = true end
 			end
+			if sample.face and o.face and sample.face ~= o.face then hitFace = true end
 		end
 		if hitRot then addSig(inf, "mov:rot") end
 		if hitPos then addSig(inf, "mov:pos") end
@@ -10001,50 +10088,18 @@ end)()
 				end
 			end
 			if next(tpl.props) ~= nil then
-				for pn, rpp in pairs(tpl.props) do
-					local lm = m:FindFirstChild(pn)
-					if not (lm and (lm:IsA("Model") or lm:IsA("Folder"))) then
-						addSig(inf, "prop:" .. pn)
-					else
-						local live = {}
-						for _, d in ipairs(lm:GetDescendants()) do
-							if d:IsA("BasePart") then live[d.Name] = d end
-						end
-						for qn, rq in pairs(rpp) do
-							local ld = live[qn]
-							if not ld then
-								addSig(inf, "pmenos:" .. pn .. "." .. qn)
-							else
-								local s, b = ld.Size, rq.size
-								if sizeDiff(s, b) then
-									addSig(inf, string.format("ptam:%s.%s:%.2f,%.2f,%.2f", pn, qn, s.X, s.Y, s.Z))
-								end
-								local ltr = ld.Transparency or 0
-								if ltr > rq.tr + 0.25 then
-									addSig(inf, "psumiu:" .. pn .. "." .. qn .. string.format(":%.2f", ltr))
-								end
-								if ld.Material ~= rq.mat then addSig(inf, "pmat:" .. pn .. "." .. qn .. ":" .. tostring(ld.Material)) end
-								local c = ld.Color
-								if rq.col and colDiff(c, rq.col) then
-									addSig(inf, string.format("pcor:%s.%s:%d,%d,%d", pn, qn, math.floor(c.R * 99 + 0.5), math.floor(c.G * 99 + 0.5), math.floor(c.B * 99 + 0.5)))
-								end
-							end
-						end
-						for qn in pairs(live) do
-							if not rpp[qn] then
-								local key = pn .. "." .. qn
-								if PROP_OK_EXTRA[key] then
-									inf.pextra = inf.pextra and (inf.pextra .. "+" .. key) or key
-								else
-									addSig(inf, "pmais:" .. key)
-								end
-							end
-						end
-					end
-				end
+				for pn, rpp in pairs(tpl.props) do cmpProp(inf, m, pn, rpp) end
 				for _, c in ipairs(m:GetChildren()) do
 					if c:IsA("Model") and PROPS[c.Name] and tpl.props[c.Name] == nil then
 						addSig(inf, "ptroca:" .. c.Name)
+					end
+				end
+			elseif not tpl.fromRig then
+				-- idle sem rig no Index: prop contra Assets.Index.Props.<nome>
+				for _, c in ipairs(m:GetChildren()) do
+					if c:IsA("Model") and PROPS[c.Name] then
+						local rpp = propTplOf(c.Name)
+						if rpp then cmpProp(inf, m, c.Name, rpp) end
 					end
 				end
 			end
@@ -10728,6 +10783,20 @@ end)()
 		lines[#lines + 1] = "place=" .. tostring(game.PlaceId) .. " version=" .. tostring(game.PlaceVersion)
 		lines[#lines + 1] = "RoundId=" .. tostring(PLAYER:GetAttribute("RoundId")) .. " Phase=" .. tostring(PLAYER:GetAttribute("RoundPhase")) .. " Cabin=" .. tostring(PLAYER:GetAttribute("RoundCabin")) .. " Class=" .. tostring(PLAYER:GetAttribute("RoundClass")) .. " Section=" .. tostring(PLAYER:GetAttribute("RoundSection")) .. " Out=" .. tostring(PLAYER:GetAttribute("RoundOut"))
 		lines[#lines + 1] = "Mode=" .. tostring(PLAYER:GetAttribute("RoundMode")) .. " Ending=" .. tostring(PLAYER:GetAttribute("RoundEnding")) .. " Reveal=" .. tostring(PLAYER:GetAttribute("RoundReveal"))
+		do
+			local okR, rn = pcall(function()
+				local assets = ReplicatedStorage:FindFirstChild("Assets")
+				local index = assets and assets:FindFirstChild("Index")
+				local rigs = index and index:FindFirstChild("Rigs")
+				local props = index and index:FindFirstChild("Props")
+				local a, b = {}, {}
+				if rigs then for _, c in ipairs(rigs:GetChildren()) do a[#a + 1] = c.Name end end
+				if props then for _, c in ipairs(props:GetChildren()) do b[#b + 1] = c.Name end end
+				table.sort(a); table.sort(b)
+				return "Rigs=[" .. table.concat(a, ",") .. "] Props=[" .. table.concat(b, ",") .. "]"
+			end)
+			lines[#lines + 1] = okR and rn or "Rigs=? Props=?"
+		end
 		lines[#lines + 1] = "ScannerCharges=" .. tostring(PLAYER:GetAttribute("ScannerCharges")) .. " ScansOwned=" .. tostring(PLAYER:GetAttribute("ScansOwned"))
 		lines[#lines + 1] = "cab=" .. tostring(cab and cab:GetFullName() or "nil") .. " passageiros=" .. tostring(#infos)
 		do
