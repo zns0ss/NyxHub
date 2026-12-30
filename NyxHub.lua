@@ -9450,6 +9450,13 @@ end)()
 		Book = { "Book" }, Notebook = { "Notebook", "Pen" }, Coffee = { "Cup" },
 		SafetyCard = { "SafetyCard" }, EyeMask = { "EyeMask", "NeckPillow" }, CheckWatch = { "Watch" },
 	}
+	-- partes que o jogo cria no prop durante o voo e que NAO existem no template
+	-- Rigs.<Idle>: se contassem como dica, todo passageiro Notebook normal marcaria.
+	local PROP_OK_EXTRA = {
+		["Notebook.Binding"] = true,
+		["Notebook.Page"] = true,
+		["Notebook.UsedSheets"] = true,
+	}
 	local STRONG = {
 		StretchedNeck = true, SecondHead = true, HeldHead = true, HeldHair = true,
 		Echo = true, Afterimage = true, Torn = true, Mask = true, Tee = true,
@@ -10024,7 +10031,14 @@ end)()
 							end
 						end
 						for qn in pairs(live) do
-							if not rpp[qn] then addSig(inf, "pmais:" .. pn .. "." .. qn) end
+							if not rpp[qn] then
+								local key = pn .. "." .. qn
+								if PROP_OK_EXTRA[key] then
+									inf.pextra = inf.pextra and (inf.pextra .. "+" .. key) or key
+								else
+									addSig(inf, "pmais:" .. key)
+								end
+							end
 						end
 					end
 				end
@@ -10652,6 +10666,7 @@ end)()
 		local tr = G13.track[m]
 		out[#out + 1] = string.format("--- %s | sig=%s | anom=%s | score=%s | lastSig=%s (dt=%.1fs) | body=%s | idle=%s tpl=%s", tostring(m.Name), tostring(info.sig), tostring(info.anom), tostring(G13.score[m]), tostring(tr and tr.sig or "nil"), tr and (os.clock() - tr.t) or -1, info.body ~= m and tostring(info.body.Name) or "self", tostring(info.idle), tostring(info.tpl))
 		if info.removed then out[#out + 1] = "  cortado(>=metade)=" .. tostring(info.removed) end
+		if info.pextra then out[#out + 1] = "  pextra(ok)=" .. tostring(info.pextra) end
 		if info.rawSig and info.rawSig ~= (info.sig or "") then out[#out + 1] = "  bruto=" .. tostring(info.rawSig) end
 		local sn = G13.seen[m]
 		if sn then
