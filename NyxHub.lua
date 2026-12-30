@@ -9464,6 +9464,10 @@ end)()
 		track = setmetatable({}, { __mode = "k" }),
 		esp = {},
 		conns = {},
+		tpl = nil,
+		seen = setmetatable({}, { __mode = "k" }),
+		log = {},
+		lastReveal = nil,
 		bound = false,
 		status = "",
 		flash = nil,
@@ -9653,6 +9657,74 @@ end)()
 		end
 		G13.faces = false
 		return nil
+	end
+
+	local function idleOf(m)
+		local ok, v = pcall(function() return m:GetAttribute("Idle") end)
+		if ok and type(v) == "string" and v ~= "" then return v end
+		local okN, idle = pcall(function() return string.match(m.Name, "^Passenger_(.+)$") end)
+		if okN then return idle end
+		return nil
+	end
+
+	local function logLine(s)
+		local lg = G13.log
+		if type(lg) ~= "table" then lg = {}; G13.log = lg end
+		lg[#lg + 1] = string.format("[%.1f] %s", os.clock(), s)
+		while #lg > 140 do table.remove(lg, 1) end
+	end
+
+	local function tplPart(p)
+		return { size = p.Size, tr = p.Transparency or 0, mat = p.Material, col = p.Color }
+	end
+
+	-- template real do idle: ReplicatedStorage.Assets.Index.Rigs.<Idle>.Passenger
+	-- (corpo + props) — o passageiro do voo e clone dele + anomalia.
+	local function templateOf(idle)
+		if not idle then return nil end
+		if type(G13.tpl) ~= "table" then G13.tpl = {} end
+		local hit = G13.tpl[idle]
+		if hit ~= nil then
+			if hit then return hit end
+			return nil
+		end
+		local ref = nil
+		pcall(function()
+			local rs = ReplicatedStorage
+			local assets = rs:FindFirstChild("Assets")
+			local index = assets and assets:FindFirstChild("Index")
+			local rigs = index and index:FindFirstChild("Rigs")
+			local holder = rigs and rigs:FindFirstChild(idle)
+			local rig = holder and holder:FindFirstChild("Passenger")
+			if not (rig and rig:IsA("Model")) then return end
+			ref = { parts = {}, props = {} }
+			for _, c in ipairs(rig:GetChildren()) do
+				if c:IsA("BasePart") then
+					ref.parts[c.Name] = tplPart(c)
+				elseif c:IsA("Model") and c.Name ~= "Status" then
+					local pp, n2 = {}, 0
+					for _, d in ipairs(c:GetDescendants()) do
+						if d:IsA("BasePart") then
+							n2 = n2 + 1
+							pp[d.Name] = tplPart(d)
+						end
+					end
+					if n2 > 0 then ref.props[c.Name] = pp end
+				end
+			end
+		end)
+		G13.tpl[idle] = ref or false
+		return ref
+	end
+
+	local function sizeDiff(s, b)
+		return math.abs(s.X - b.X) > 0.04 * b.X + 0.03
+			or math.abs(s.Y - b.Y) > 0.04 * b.Y + 0.03
+			or math.abs(s.Z - b.Z) > 0.04 * b.Z + 0.03
+	end
+
+	local function colDiff(c, r)
+		return (math.abs(c.R - r.R) + math.abs(c.G - r.G) + math.abs(c.B - r.B)) > 0.35
 	end
 
 	local function isDownAttr(m, body)
@@ -9897,6 +9969,72 @@ end)()
 				if #pl > 0 and vis == 0 then addSig(inf, "prop:oculto:" .. pn) end
 			end
 		end
+		-- comparacao EXATA com o template do idle (corpo + props)
+		local idle = idleOf(m)
+		inf.idle = idle
+		local tpl = templateOf(idle)
+		inf.tpl = tpl ~= nil
+		if tpl and body == m then
+			for nm, rp in pairs(tpl.parts) do
+				local lp = m:FindFirstChild(nm)
+				if lp and lp:IsA("BasePart") then
+					local s, b = lp.Size, rp.size
+					if sizeDiff(s, b) then
+						addSig(inf, string.format("tam:%s:%.2f,%.2f,%.2f", nm, s.X, s.Y, s.Z))
+					end
+					local ltr = lp.Transparency or 0
+					if ltr > rp.tr + 0.25 then
+						addSig(inf, string.format("sumiu:%s:%.2f", nm, ltr))
+					end
+					if lp.Material ~= rp.mat then addSig(inf, "mat:" .. nm .. ":" .. tostring(lp.Material)) end
+					local c = lp.Color
+					if rp.col and colDiff(c, rp.col) then
+						addSig(inf, string.format("cor:%s:%d,%d,%d", nm, math.floor(c.R * 99 + 0.5), math.floor(c.G * 99 + 0.5), math.floor(c.B * 99 + 0.5)))
+					end
+				end
+			end
+			if next(tpl.props) ~= nil then
+				for pn, rpp in pairs(tpl.props) do
+					local lm = m:FindFirstChild(pn)
+					if not (lm and (lm:IsA("Model") or lm:IsA("Folder"))) then
+						addSig(inf, "prop:" .. pn)
+					else
+						local live = {}
+						for _, d in ipairs(lm:GetDescendants()) do
+							if d:IsA("BasePart") then live[d.Name] = d end
+						end
+						for qn, rq in pairs(rpp) do
+							local ld = live[qn]
+							if not ld then
+								addSig(inf, "pmenos:" .. pn .. "." .. qn)
+							else
+								local s, b = ld.Size, rq.size
+								if sizeDiff(s, b) then
+									addSig(inf, string.format("ptam:%s.%s:%.2f,%.2f,%.2f", pn, qn, s.X, s.Y, s.Z))
+								end
+								local ltr = ld.Transparency or 0
+								if ltr > rq.tr + 0.25 then
+									addSig(inf, "psumiu:" .. pn .. "." .. qn .. string.format(":%.2f", ltr))
+								end
+								if ld.Material ~= rq.mat then addSig(inf, "pmat:" .. pn .. "." .. qn .. ":" .. tostring(ld.Material)) end
+								local c = ld.Color
+								if rq.col and colDiff(c, rq.col) then
+									addSig(inf, string.format("pcor:%s.%s:%d,%d,%d", pn, qn, math.floor(c.R * 99 + 0.5), math.floor(c.G * 99 + 0.5), math.floor(c.B * 99 + 0.5)))
+								end
+							end
+						end
+						for qn in pairs(live) do
+							if not rpp[qn] then addSig(inf, "pmais:" .. pn .. "." .. qn) end
+						end
+					end
+				end
+				for _, c in ipairs(m:GetChildren()) do
+					if c:IsA("Model") and PROPS[c.Name] and tpl.props[c.Name] == nil then
+						addSig(inf, "ptroca:" .. c.Name)
+					end
+				end
+			end
+		end
 		if inf.root and inf.root.CFrame.UpVector.Y < 0.35 then addSig(inf, "pose:flip") end
 
 		if tors2 then
@@ -9935,6 +10073,7 @@ end)()
 		end
 
 		if now then dynCheck(inf, now) end
+		inf.rawSig = inf.sig
 		return inf
 	end
 
@@ -10087,11 +10226,12 @@ end)()
 			end
 			for _, inf in ipairs(infos) do
 				if inf.sig then
-					local keep = {}
+					local keep, cut = {}, {}
 					for tok in string.gmatch(inf.sig, "[^+]+") do
-						if (counts[tok] or 0) <= nAll / 2 then keep[#keep + 1] = tok end
+						if (counts[tok] or 0) <= nAll / 2 then keep[#keep + 1] = tok else cut[#cut + 1] = tok end
 					end
 					inf.sig = #keep > 0 and table.concat(keep, "+") or nil
+					if #cut > 0 then inf.removed = table.concat(cut, "+") end
 				end
 			end
 		end
@@ -10137,6 +10277,16 @@ end)()
 			if inf.sig then
 				G13.track[m] = { sig = inf.sig, t = now, score = G13.score[m] or 0 }
 			end
+			if inf.sig then
+				local sn = G13.seen[m]
+				if not sn then sn = {}; G13.seen[m] = sn end
+				for tok in string.gmatch(inf.sig, "[^+]+") do
+					if not sn[tok] then
+						sn[tok] = true
+						logLine("sig " .. tostring(m.Name) .. " " .. tok)
+					end
+				end
+			end
 		end
 		return infos, cab
 	end
@@ -10164,8 +10314,12 @@ end)()
 		G13.score = setmetatable({}, { __mode = "k" })
 		G13.hist = setmetatable({}, { __mode = "k" })
 		G13.track = setmetatable({}, { __mode = "k" })
+		G13.seen = setmetatable({}, { __mode = "k" })
 		G13.stats = nil
 		G13.scan.fail = 0
+		local rv0 = PLAYER:GetAttribute("RoundReveal")
+		if typeof(rv0) == "string" then G13.lastReveal = rv0 end
+		logLine("reset " .. tostring(sig) .. " mode=" .. tostring(PLAYER:GetAttribute("RoundMode")) .. " reveal=" .. tostring(rv0) .. " ending=" .. tostring(PLAYER:GetAttribute("RoundEnding")))
 		G13.scan.supported = false
 		G13.scan.unsupported = false
 		G13.scan.triedZero = false
@@ -10177,6 +10331,11 @@ end)()
 	local function tickRound()
 		local sig = tostring(PLAYER:GetAttribute("RoundId")) .. "|" .. tostring(PLAYER:GetAttribute("RoundClass")) .. "|" .. tostring(PLAYER:GetAttribute("RoundSection"))
 		if G13.roundSig ~= sig then resetRound(sig) end
+		local rv = PLAYER:GetAttribute("RoundReveal")
+		if typeof(rv) == "string" and rv ~= G13.lastReveal then
+			G13.lastReveal = rv
+			logLine("reveal " .. rv)
+		end
 	end
 
 	local function apply(info)
@@ -10450,6 +10609,7 @@ end)()
 				G13.scan.supported = true
 				G13.scan.fail = 0
 				if typeof(target) == "Instance" and target:IsA("Model") and isPassengerModel(target) then
+					logLine("scan " .. tostring(target.Name) .. " isAnom=" .. tostring(isAnom))
 					if isAnom == true then
 						G13.human[target] = nil
 						G13.known[target] = true
@@ -10473,6 +10633,7 @@ end)()
 				if not model and typeof(hitPos) == "Vector3" then model = nearestPassengerTo(hitPos, 8) end
 				if not model and shooter == PLAYER then model = aimedPassenger() end
 				if not model then return end
+				logLine("shot " .. tostring(model.Name) .. " " .. tostring(result))
 				if result == "Anomaly" then
 					G13.human[model] = nil
 					G13.known[model] = true
@@ -10489,7 +10650,16 @@ end)()
 		local out = {}
 		local m = info.model
 		local tr = G13.track[m]
-		out[#out + 1] = string.format("--- %s | sig=%s | anom=%s | score=%s | lastSig=%s (dt=%.1fs) | body=%s", tostring(m.Name), tostring(info.sig), tostring(info.anom), tostring(G13.score[m]), tostring(tr and tr.sig or "nil"), tr and (os.clock() - tr.t) or -1, info.body ~= m and tostring(info.body.Name) or "self")
+		out[#out + 1] = string.format("--- %s | sig=%s | anom=%s | score=%s | lastSig=%s (dt=%.1fs) | body=%s | idle=%s tpl=%s", tostring(m.Name), tostring(info.sig), tostring(info.anom), tostring(G13.score[m]), tostring(tr and tr.sig or "nil"), tr and (os.clock() - tr.t) or -1, info.body ~= m and tostring(info.body.Name) or "self", tostring(info.idle), tostring(info.tpl))
+		if info.removed then out[#out + 1] = "  cortado(>=metade)=" .. tostring(info.removed) end
+		if info.rawSig and info.rawSig ~= (info.sig or "") then out[#out + 1] = "  bruto=" .. tostring(info.rawSig) end
+		local sn = G13.seen[m]
+		if sn then
+			local ks = {}
+			for k in pairs(sn) do ks[#ks + 1] = k end
+			table.sort(ks)
+			if #ks > 0 then out[#out + 1] = "  vistos=" .. table.concat(ks, "|") end
+		end
 		local okA, attrs = pcall(function() return m:GetAttributes() end)
 		if okA and type(attrs) == "table" then
 			for k, v in pairs(attrs) do out[#out + 1] = "  attr " .. tostring(k) .. "=" .. tostring(v) end
@@ -10542,6 +10712,7 @@ end)()
 		lines[#lines + 1] = "=== NyxHub G13 cabine dump ==="
 		lines[#lines + 1] = "place=" .. tostring(game.PlaceId) .. " version=" .. tostring(game.PlaceVersion)
 		lines[#lines + 1] = "RoundId=" .. tostring(PLAYER:GetAttribute("RoundId")) .. " Phase=" .. tostring(PLAYER:GetAttribute("RoundPhase")) .. " Cabin=" .. tostring(PLAYER:GetAttribute("RoundCabin")) .. " Class=" .. tostring(PLAYER:GetAttribute("RoundClass")) .. " Section=" .. tostring(PLAYER:GetAttribute("RoundSection")) .. " Out=" .. tostring(PLAYER:GetAttribute("RoundOut"))
+		lines[#lines + 1] = "Mode=" .. tostring(PLAYER:GetAttribute("RoundMode")) .. " Ending=" .. tostring(PLAYER:GetAttribute("RoundEnding")) .. " Reveal=" .. tostring(PLAYER:GetAttribute("RoundReveal"))
 		lines[#lines + 1] = "ScannerCharges=" .. tostring(PLAYER:GetAttribute("ScannerCharges")) .. " ScansOwned=" .. tostring(PLAYER:GetAttribute("ScansOwned"))
 		lines[#lines + 1] = "cab=" .. tostring(cab and cab:GetFullName() or "nil") .. " passageiros=" .. tostring(#infos)
 		do
@@ -10566,6 +10737,9 @@ end)()
 			lines[#lines + 1] = string.format("cabSeatParts=%d medSeatY=%s sample=%s", #seats, medY and string.format("%.2f", medY) or "nil", seats[1] and tostring(seats[1].Name) or "-")
 		end
 		for _, info in ipairs(infos) do lines[#lines + 1] = dumpInfo(info) end
+		local lg = G13.log or {}
+		lines[#lines + 1] = "--- LOG (" .. tostring(#lg) .. ")"
+		for _, l in ipairs(lg) do lines[#lines + 1] = tostring(l) end
 		local txt = table.concat(lines, "\n")
 		local okW = false
 		if type(writefile) == "function" then okW = pcall(writefile, "NyxHub_g13_cabine.txt", txt) end
