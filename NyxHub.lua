@@ -388,17 +388,18 @@ local Config = {
 	},
 	-- Jogo 14 (Timebomb Duels): hitbox expander nas hitboxes que o jogo
 	-- reconhece (membros R6 via Humanoid:GetLimb + Handle de Tool, ex.
-	-- BombHandle). Real = passe real no servidor: com a bomba na mao e o
-	-- inimigo dentro de RealRange, da um snap do HRP em cima dele por
-	-- ~0.2s (posicao replica pro servidor) pro BombHandle encostar de
-	-- verdade e o passe registrar; depois volta pro lugar.
+	-- BombHandle). Reach = hitbox da bomba: com a bomba na mao e o inimigo
+	-- dentro de ReachRange, solta o weld local do BombHandle e leva o handle
+	-- ate o alvo (velocidade limitada); o handle e parte client-owned e o
+	-- CFrame dele replica pro servidor, onde o contato registra o passe,
+	-- sem mover o personagem.
 	G14Hit = {
-		Enabled   = false,
-		Scale     = 6,
-		Dummies   = true,
-		Outline   = false,
-		Real      = true,
-		RealRange = 10,
+		Enabled    = false,
+		Scale      = 6,
+		Dummies    = true,
+		Outline    = false,
+		Reach      = true,
+		ReachRange = 10,
 	},
 	-- Jogo 14: ESP so na partida (Status InDuel/InFFA) e so inimigos
 	-- (lado oposto da arena no duelo; todo mundo menos eu no FFA).
@@ -10326,15 +10327,25 @@ end)()
 --   ~= Enum.Limb.Unknown, ou parte filha de Tool com "Handle" no nome
 --   (BombHandle). O "Show Hitbox Outlines" do jogo desenha o contorno
 --   nessas mesmas partes (jogador + bomba).
---   O passe da bomba e do servidor: nao ha remote de passe no dump (o
---   cliente so manda a propria posicao no CharacterReplicator.UpdateCFrame
---   a 60Hz e o server replica pros outros). O expander e 100% local:
+--   O passe da bomba e do servidor: nao ha remote de passe no dump. O
+--   cliente manda a propria posicao no CharacterReplicator.UpdateCFrame a
+--   60Hz (so HRP.CFrame) e o personagem do proprio jogador e fisica normal
+--   client-owned (Humanoid default). Size/CanTouch/CanQuery nao replicam
+--   (os "hitbox expander" da comunidade que foram abertos sao so isso:
+--   escala local, igual a esta), mas o CFrame de parte client-owned
+--   replica pro servidor. O expander local:
 --     - escala o Size das partes-hitbox dos OUTROS jogadores (x fator)
 --       e deixa a original invisivel, sem colisao/query/touch e massless;
 --     - cria um clone visual "<Nome>_Visual" do tamanho original, soldado
 --       na parte escalada (WeldConstraint), pro avatar e a bomba nao mudarem;
---     - so propriedades locais: nada disso replica pro servidor, sem hook,
---       sem remote e sem tocar no proprio personagem.
+--     - so propriedades locais: nada disso replica pro servidor.
+--   Hitbox da bomba (Reach): o BombHandle (filho de Tool com "Handle" no
+--   nome, a "bomba" que o Show Hitbox Outlines desenha) e parte
+--   client-owned. Com a bomba na mao e um alvo dentro de ReachRange o
+--   script tira o weld local (RightGrip), leva o handle ate o HRP do alvo
+--   (REACH_SPEED) e devolve pra mao quando nao ha alvo; o CFrame do
+--   handle replica e o contato no servidor registra o passe. O personagem
+--   nao se move.
 --   Restaura tudo ao desligar, na morte (antes do ragdoll clonar o
 --   character) e quando a parte sai do personagem (Tool desequipada).
 --   HumanoidRootPart/FakeRoot intactos (nao sao hitbox no jogo). Contorno
@@ -10355,8 +10366,8 @@ end)()
 		watched = {},
 		esp = {},
 		espCount = 0,
-		realActive = false,
-		snapOk = 0,
+		reachActive = false,
+		reachOk = 0,
 		lastScan = -10,
 		tracked = 0,
 		note = "",
@@ -10375,7 +10386,7 @@ end)()
 	local function cfg()
 		local c = Config.G14Hit
 		if type(c) ~= "table" then
-			c = { Enabled = false, Scale = 6, Dummies = true, Outline = false, Real = true, RealRange = 10 }
+			c = { Enabled = false, Scale = 6, Dummies = true, Outline = false, Reach = true, ReachRange = 10 }
 			Config.G14Hit = c
 		end
 		return c
@@ -10898,51 +10909,70 @@ end)()
 		G14.espCount = n
 	end
 
-	--──────────────────── PASSE REAL (snap no servidor) ─────────────────
-	-- O jogo manda o HRP.CFrame do cliente pro servidor 60x/s
-	-- (CharacterReplicator.UpdateCFrame) e a fisica do personagem e nossa:
-	-- a posicao que vale pro servidor e a que o cliente manda. Entao o
-	-- "hitbox real" e: com a bomba na mao e um inimigo (ou dummy) dentro
-	-- do alcance, poe o HRP em cima do HRP dele por ~0.2s — o servidor ve
-	-- o BombHandle encostando no corpo dele e registra o passe. Quando a
-	-- bomba sai do nosso character (passe ok) ou a janela acaba, volta
-	-- pro CFrame original. E teleporte visivel pro servidor/outros
-	-- clientes (nao e indetectavel).
-	local SNAP_WINDOW = 0.20
-	local SNAP_OFFSETS = {
-		{ 0, 0, 0 },
-		{ 0, 0.25, 0 },
-		{ 0.4, 0, 0.4 },
-		{ -0.4, 0, -0.4 },
-		{ 0.4, 0, -0.4 },
-		{ -0.4, 0, 0.4 },
-	}
-	local realState = {
+	--──────────────────── HITBOX DA BOMBA (alcance real) ───────────────
+	-- O que replica do cliente pro servidor (dump): alem do HRP.CFrame no
+	-- CharacterReplicator.UpdateCFrame (que so carrega o HRP), o personagem
+	-- do proprio jogador e fisica normal client-owned (Humanoid default): o
+	-- cliente simula e o engine replica as CFrames das partes pro servidor.
+	-- Size/CanTouch/CanQuery nao replicam (por isso o expander comum e so
+	-- visual), mas CFrame de parte client-owned replica. O BombHandle (a
+	-- "hitbox da bomba" que o Show Hitbox Outlines desenha, filho de Tool
+	-- com "Handle" no nome) e uma dessas partes. Entao, com a bomba na mao
+	-- e um inimigo dentro do alcance: tira o weld local do handle
+	-- (RightGrip etc.), leva o BombHandle ate o HRP do alvo a REACH_SPEED e
+	-- segura la; o servidor ve o handle tocando o corpo dele e registra o
+	-- passe. Teu personagem fica onde esta. Sem alvo no alcance o handle
+	-- volta pra mao e o weld e religado. Se a bomba sai do nosso character
+	-- (passe ok) conta em G14.reachOk.
+	local REACH_SPEED = 70
+
+	local reachState = {
 		active = false,
-		origCF = nil,
-		untilT = 0,
-		nextTry = 0,
+		handle = nil,
+		joints = nil,
+		orig = nil,
+		rot = nil,
+		arm = nil,
+		off = nil,
 		target = nil,
-		step = 0,
+		lastT = 0,
 	}
 
 	-- Tool da bomba equipada no personagem (Tool com BombHandle dentro)
 	local function bombToolOf(char)
-		if char == nil then return nil end
+		if char == nil then return nil, nil end
 		local ok, list = pcall(function() return char:GetChildren() end)
-		if not ok or type(list) ~= "table" then return nil end
+		if not ok or type(list) ~= "table" then return nil, nil end
 		for i = 1, #list do
 			local t = list[i]
 			if t:IsA("Tool") then
 				local okH, h = pcall(function() return t:FindFirstChild("BombHandle", true) end)
-				if okH and h ~= nil then return t end
+				if okH and h ~= nil then return t, h end
 			end
 		end
-		return nil
+		return nil, nil
+	end
+
+	-- joints que seguram o handle no personagem (RightGrip etc.)
+	local function collectHandleJoints(char, handle)
+		local out = {}
+		local ok, list = pcall(function() return char:GetDescendants() end)
+		if not ok or type(list) ~= "table" then return out end
+		for i = 1, #list do
+			local d = list[i]
+			if d:IsA("JointInstance") or d:IsA("WeldConstraint") then
+				local okP, p0 = pcall(function() return d.Part0 end)
+				local okQ, p1 = pcall(function() return d.Part1 end)
+				if (okP and p0 == handle) or (okQ and p1 == handle) then
+					out[#out + 1] = { obj = d, parent = d.Parent }
+				end
+			end
+		end
+		return out
 	end
 
 	-- inimigos vivos da partida + dummies de treino dentro do alcance
-	local function snapTargets(myPos, reach)
+	local function reachTargets(myPos, range)
 		local out = {}
 		local list = enemyPlayers()
 		if list ~= nil then
@@ -10952,8 +10982,8 @@ end)()
 					local hrp = ch:FindFirstChild("HumanoidRootPart")
 					if hrp ~= nil then
 						local d = (hrp.Position - myPos).Magnitude
-						if d <= reach then
-							out[#out + 1] = { ch = ch, d = d }
+						if d <= range then
+							out[#out + 1] = { ch = ch, hrp = hrp, d = d }
 						end
 					end
 				end
@@ -10971,8 +11001,8 @@ end)()
 							local hrp = m:FindFirstChild("HumanoidRootPart")
 							if hum ~= nil and hrp ~= nil and hum.Health > 0 then
 								local d = (hrp.Position - myPos).Magnitude
-								if d <= reach then
-									out[#out + 1] = { ch = m, d = d }
+								if d <= range then
+									out[#out + 1] = { ch = m, hrp = hrp, d = d }
 								end
 							end
 						end
@@ -10984,27 +11014,114 @@ end)()
 		return out
 	end
 
-	local function restoreRealCF(hrp)
-		if hrp ~= nil and realState.origCF ~= nil then
+	-- fim do estado: restoreWeld = true religa o handle na mao (a bomba
+	-- ainda e nossa); false = a bomba saiu (passe) ou morremos: so descarta
+	local function endReach(restoreWeld)
+		local st = reachState
+		local h = st.handle
+		if restoreWeld and h ~= nil and h.Parent ~= nil and st.joints ~= nil then
+			if st.arm ~= nil and st.arm.Parent ~= nil and st.off ~= nil then
+				pcall(function()
+					local p = st.arm.Position + st.off
+					h.CFrame = CFrame.new(p.X, p.Y, p.Z) * st.rot
+					h.AssemblyLinearVelocity = Vector3.new(0, 0, 0)
+					h.AssemblyAngularVelocity = Vector3.new(0, 0, 0)
+				end)
+			end
+			for i = 1, #st.joints do
+				local rec = st.joints[i]
+				if rec.obj ~= nil and rec.parent ~= nil and rec.parent.Parent ~= nil then
+					pcall(function() rec.obj.Parent = rec.parent end)
+				elseif rec.obj ~= nil then
+					pcall(function() rec.obj:Destroy() end)
+				end
+			end
+		elseif st.joints ~= nil then
+			for i = 1, #st.joints do
+				local rec = st.joints[i]
+				if rec.obj ~= nil and rec.obj.Parent == nil then
+					pcall(function() rec.obj:Destroy() end)
+				end
+			end
+		end
+		if h ~= nil and st.orig ~= nil then
 			pcall(function()
-				hrp.CFrame = realState.origCF
-				hrp.AssemblyLinearVelocity = Vector3.new(0, 0, 0)
-				hrp.AssemblyAngularVelocity = Vector3.new(0, 0, 0)
+				h.CanCollide = st.orig.CanCollide
+				h.Massless = st.orig.Massless
 			end)
 		end
+		st.active = false
+		st.handle = nil
+		st.joints = nil
+		st.orig = nil
+		st.rot = nil
+		st.arm = nil
+		st.off = nil
+		st.target = nil
+		st.lastT = 0
 	end
 
-	local function snapTo(hrp, thrp, idx)
-		local off = SNAP_OFFSETS[idx] or SNAP_OFFSETS[1]
-		local cf = thrp.CFrame * CFrame.new(off[1], off[2], off[3])
+	-- solta o handle do braco (guarda os joints originais) e comeca a levar
+	local function beginReach(char, h, now)
+		local st = reachState
+		local joints = collectHandleJoints(char, h)
+		if #joints == 0 then return false end
+		local arm = nil
+		for i = 1, #joints do
+			local okP, p0 = pcall(function() return joints[i].obj.Part0 end)
+			if okP and p0 ~= nil and p0 ~= h then arm = p0 break end
+		end
+		if arm == nil then return false end
+		local okO, off = pcall(function() return h.Position - arm.Position end)
+		if not okO or off == nil then return false end
+		local okR, rot = pcall(function() return h.CFrame - h.CFrame.Position end)
+		if not okR or rot == nil then rot = CFrame.new(0, 0, 0) end
+		st.orig = { CanCollide = h.CanCollide, Massless = h.Massless }
+		for i = 1, #joints do
+			pcall(function() joints[i].obj.Parent = nil end)
+		end
+		st.active = true
+		st.handle = h
+		st.joints = joints
+		st.rot = rot
+		st.arm = arm
+		st.off = off
+		st.target = nil
+		st.lastT = now
 		pcall(function()
-			hrp.CFrame = cf
-			hrp.AssemblyLinearVelocity = Vector3.new(0, 0, 0)
-			hrp.AssemblyAngularVelocity = Vector3.new(0, 0, 0)
+			h.Anchored = false
+			h.CanCollide = false
+			h.Massless = true
+			h.AssemblyLinearVelocity = Vector3.new(0, 0, 0)
+			h.AssemblyAngularVelocity = Vector3.new(0, 0, 0)
 		end)
+		return true
 	end
 
-	local function realStep()
+	-- anda o handle ate dest a REACH_SPEED (studs/s); true = chegou
+	local function moveHandle(h, rot, dest, dt)
+		local okP, cur = pcall(function() return h.Position end)
+		if not okP or cur == nil then return false end
+		local dx, dy, dz = dest.X - cur.X, dest.Y - cur.Y, dest.Z - cur.Z
+		local dist = math.sqrt(dx * dx + dy * dy + dz * dz)
+		local step = REACH_SPEED * dt
+		if step < 0.001 then step = 0.001 end
+		local nx, ny, nz
+		if dist <= step or dist < 0.001 then
+			nx, ny, nz = dest.X, dest.Y, dest.Z
+		else
+			local f = step / dist
+			nx, ny, nz = cur.X + dx * f, cur.Y + dy * f, cur.Z + dz * f
+		end
+		pcall(function()
+			h.CFrame = CFrame.new(nx, ny, nz) * rot
+			h.AssemblyLinearVelocity = Vector3.new(0, 0, 0)
+			h.AssemblyAngularVelocity = Vector3.new(0, 0, 0)
+		end)
+		return dist <= step
+	end
+
+	local function reachStep()
 		local c = cfg()
 		local now = os.clock()
 		local char = LocalPlayer.Character
@@ -11014,70 +11131,64 @@ end)()
 			hum = char:FindFirstChildOfClass("Humanoid")
 		end
 		local alive = hum ~= nil and hum.Health > 0 and hrp ~= nil
-		local bomb = nil
-		if alive then bomb = bombToolOf(char) end
+		local bomb, h = nil, nil
+		if alive then bomb, h = bombToolOf(char) end
 
-		if realState.active then
-			if not alive then
-				realState.active = false
-				realState.origCF = nil
-				realState.target = nil
+		local st = reachState
+		local reach = tonumber(c.ReachRange) or 10
+		if reach < 3 then reach = 3 elseif reach > 40 then reach = 40 end
+		local want = c.Enabled == true and c.Reach ~= false
+
+		if st.active then
+			if h == nil or h.Parent == nil or st.handle ~= h then
+				-- a bomba saiu do nosso character: o passe registrou
+				if bomb == nil and alive then
+					G14.reachOk = (G14.reachOk or 0) + 1
+				end
+				endReach(false)
 				return
 			end
-			if bomb == nil then
-				-- a bomba saiu do nosso personagem: o passe registrou
-				restoreRealCF(hrp)
-				realState.active = false
-				realState.origCF = nil
-				realState.target = nil
-				realState.nextTry = now + 0.3
-				G14.snapOk = (G14.snapOk or 0) + 1
+			if not want or not alive then
+				endReach(true)
 				return
 			end
-			local tch = realState.target
-			local thrp = nil
-			if tch ~= nil and tch.Parent ~= nil then
-				local th = tch:FindFirstChildOfClass("Humanoid")
-				if th ~= nil and th.Health > 0 then
-					thrp = tch:FindFirstChild("HumanoidRootPart")
+			local dt = now - (st.lastT or now)
+			if dt < 0.001 then dt = 0.001 elseif dt > 0.1 then dt = 0.1 end
+			st.lastT = now
+			local tg = nil
+			if hrp ~= nil then
+				local list = reachTargets(hrp.Position, reach)
+				if #list > 0 then tg = list[1] end
+			end
+			if tg ~= nil then
+				st.target = tg.ch
+				moveHandle(h, st.rot, tg.hrp.Position, dt)
+			else
+				st.target = nil
+				local handPos = nil
+				if st.arm ~= nil and st.arm.Parent ~= nil and st.off ~= nil then
+					handPos = st.arm.Position + st.off
+				end
+				if handPos ~= nil and moveHandle(h, st.rot, handPos, dt) then
+					endReach(true)
 				end
 			end
-			if thrp == nil or now >= realState.untilT then
-				restoreRealCF(hrp)
-				realState.active = false
-				realState.origCF = nil
-				realState.target = nil
-				realState.nextTry = now + 0.8
-				return
-			end
-			realState.step = realState.step + 1
-			snapTo(hrp, thrp, ((realState.step - 1) % #SNAP_OFFSETS) + 1)
 			return
 		end
 
-		if c.Enabled ~= true or c.Real == false then return end
-		if not alive or bomb == nil then return end
-		if now < realState.nextTry then return end
-		local reach = tonumber(c.RealRange) or 10
-		if reach < 2 then reach = 2 elseif reach > 40 then reach = 40 end
-		local tg = snapTargets(hrp.Position, reach)
-		if #tg == 0 then return end
-		local tch = tg[1].ch
-		local thrp = tch:FindFirstChild("HumanoidRootPart")
-		if thrp == nil then return end
-		realState.active = true
-		realState.origCF = hrp.CFrame
-		realState.target = tch
-		realState.untilT = now + SNAP_WINDOW
-		realState.step = 1
-		snapTo(hrp, thrp, 1)
+		if not want or not alive or bomb == nil or h == nil then return end
+		local list = reachTargets(hrp.Position, reach)
+		if #list == 0 then return end
+		if beginReach(char, h, now) then
+			st.target = list[1].ch
+		end
 	end
 
 	local function step()
 		if G14.dead then return end
 		pcall(espFrame)
-		pcall(realStep)
-		G14.realActive = realState.active
+		pcall(reachStep)
+		G14.reachActive = reachState.active
 		local now = os.clock()
 		if now - G14.lastScan < 0.2 then return end
 		G14.lastScan = now
@@ -11107,16 +11218,8 @@ end)()
 			pcall(destroyEspObj, plr)
 		end
 		G14.espCount = 0
-		if realState.active and realState.origCF ~= nil then
-			local ch = LocalPlayer.Character
-			local hrp = nil
-			if ch ~= nil then hrp = ch:FindFirstChild("HumanoidRootPart") end
-			restoreRealCF(hrp)
-		end
-		realState.active = false
-		realState.origCF = nil
-		realState.target = nil
-		G14.realActive = false
+		if reachState.active then pcall(endReach, true) end
+		G14.reachActive = false
 		for i = 1, #G14.conns do
 			pcall(function() G14.conns[i]:Disconnect() end)
 		end
@@ -14265,8 +14368,8 @@ end)()
 		return s
 	end
 
-	local function realRangeNow()
-		local r = tonumber(Config.G14Hit.RealRange) or 10
+	local function reachRangeNow()
+		local r = tonumber(Config.G14Hit.ReachRange) or 10
 		r = math.floor(r + 0.5)
 		if r < 3 then r = 3 elseif r > 30 then r = 30 end
 		return r
@@ -14290,17 +14393,17 @@ end)()
 		Config.G14Hit.Outline = v
 	end)
 
-	toggle(PageTB, "Passe real (snap no servidor)", Config.G14Hit.Real ~= false, function(v)
-		Config.G14Hit.Real = v
+	toggle(PageTB, "Hitbox da bomba (alcance real)", Config.G14Hit.Reach ~= false, function(v)
+		Config.G14Hit.Reach = v
 	end)
 
-	slider(PageTB, "Alcance do passe real", 3, 30, 1, realRangeNow(), " studs", function(v)
-		Config.G14Hit.RealRange = math.floor(v + 0.5)
+	slider(PageTB, "Alcance da hitbox da bomba", 3, 30, 1, reachRangeNow(), " studs", function(v)
+		Config.G14Hit.ReachRange = math.floor(v + 0.5)
 	end)
 
 	hint("Expande no teu cliente as mesmas partes que o jogo reconhece como hitbox: membros R6 (Humanoid:GetLimb) e o Handle da bomba. A original fica invisivel e um clone visual do tamanho normal segura a aparencia. A expansao em si e local: nao replica pro servidor (o passe da bomba e validado la), sem hook e sem remote.", 64)
 
-	hint("Passe real: com a bomba na mao, quando um inimigo (ou dummy) entra no alcance o script poe teu personagem em cima dele por ~0,2s. O jogo replica teu HRP pro servidor (CharacterReplicator.UpdateCFrame) e o BombHandle encosta no corpo dele la, registrando o passe; depois volta pro lugar. E teleporte visivel pro servidor/outros clientes — funciona, mas nao e indetectavel.", 76)
+	hint("Hitbox da bomba: com a bomba na mao e um inimigo (ou dummy) dentro do alcance, o script solta o weld local do BombHandle (RightGrip) e leva o handle ate ele; o BombHandle e parte client-owned, entao o CFrame dele replica pro servidor e o contato registra o passe. Teu personagem nao sai do lugar (sem teleporte). Sem alvo no alcance o handle volta pra mao e o weld e religado.", 76)
 
 	section(PageTB, "ESP (so na partida / inimigos)")
 
@@ -14349,10 +14452,10 @@ end)()
 				local parts = {}
 				if c and c.Enabled == true then
 					parts[#parts + 1] = string.format("hitbox %dx: %d", scaleNow(), g.tracked or 0)
-					if c.Real ~= false then
-						parts[#parts + 1] = "snap " .. tostring(g.snapOk or 0)
+					if c.Reach ~= false then
+						parts[#parts + 1] = "bomba " .. tostring(g.reachOk or 0)
 					else
-						parts[#parts + 1] = "snap off"
+						parts[#parts + 1] = "bomba off"
 					end
 				else
 					parts[#parts + 1] = "hitbox desligado"
