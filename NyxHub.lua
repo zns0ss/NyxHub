@@ -386,14 +386,19 @@ local Config = {
 		Enabled = true,
 		Mark    = true,
 	},
-	-- Jogo 14 (Timebomb Duels): hitbox expander local nas hitboxes que o
-	-- jogo reconhece (membros R6 via Humanoid:GetLimb + Handle de Tool,
-	-- ex. BombHandle). So no cliente: nao replica pro servidor.
+	-- Jogo 14 (Timebomb Duels): hitbox expander nas hitboxes que o jogo
+	-- reconhece (membros R6 via Humanoid:GetLimb + Handle de Tool, ex.
+	-- BombHandle). Real = passe real no servidor: com a bomba na mao e o
+	-- inimigo dentro de RealRange, da um snap do HRP em cima dele por
+	-- ~0.2s (posicao replica pro servidor) pro BombHandle encostar de
+	-- verdade e o passe registrar; depois volta pro lugar.
 	G14Hit = {
-		Enabled  = false,
-		Scale    = 6,
-		Dummies  = true,
-		Outline  = false,
+		Enabled   = false,
+		Scale     = 6,
+		Dummies   = true,
+		Outline   = false,
+		Real      = true,
+		RealRange = 10,
 	},
 	-- Jogo 14: ESP so na partida (Status InDuel/InFFA) e so inimigos
 	-- (lado oposto da arena no duelo; todo mundo menos eu no FFA).
@@ -10350,6 +10355,8 @@ end)()
 		watched = {},
 		esp = {},
 		espCount = 0,
+		realActive = false,
+		snapOk = 0,
 		lastScan = -10,
 		tracked = 0,
 		note = "",
@@ -10368,7 +10375,7 @@ end)()
 	local function cfg()
 		local c = Config.G14Hit
 		if type(c) ~= "table" then
-			c = { Enabled = false, Scale = 6, Dummies = true, Outline = false }
+			c = { Enabled = false, Scale = 6, Dummies = true, Outline = false, Real = true, RealRange = 10 }
 			Config.G14Hit = c
 		end
 		return c
@@ -10891,9 +10898,186 @@ end)()
 		G14.espCount = n
 	end
 
+	--──────────────────── PASSE REAL (snap no servidor) ─────────────────
+	-- O jogo manda o HRP.CFrame do cliente pro servidor 60x/s
+	-- (CharacterReplicator.UpdateCFrame) e a fisica do personagem e nossa:
+	-- a posicao que vale pro servidor e a que o cliente manda. Entao o
+	-- "hitbox real" e: com a bomba na mao e um inimigo (ou dummy) dentro
+	-- do alcance, poe o HRP em cima do HRP dele por ~0.2s — o servidor ve
+	-- o BombHandle encostando no corpo dele e registra o passe. Quando a
+	-- bomba sai do nosso character (passe ok) ou a janela acaba, volta
+	-- pro CFrame original. E teleporte visivel pro servidor/outros
+	-- clientes (nao e indetectavel).
+	local SNAP_WINDOW = 0.20
+	local SNAP_OFFSETS = {
+		{ 0, 0, 0 },
+		{ 0, 0.25, 0 },
+		{ 0.4, 0, 0.4 },
+		{ -0.4, 0, -0.4 },
+		{ 0.4, 0, -0.4 },
+		{ -0.4, 0, 0.4 },
+	}
+	local realState = {
+		active = false,
+		origCF = nil,
+		untilT = 0,
+		nextTry = 0,
+		target = nil,
+		step = 0,
+	}
+
+	-- Tool da bomba equipada no personagem (Tool com BombHandle dentro)
+	local function bombToolOf(char)
+		if char == nil then return nil end
+		local ok, list = pcall(function() return char:GetChildren() end)
+		if not ok or type(list) ~= "table" then return nil end
+		for i = 1, #list do
+			local t = list[i]
+			if t:IsA("Tool") then
+				local okH, h = pcall(function() return t:FindFirstChild("BombHandle", true) end)
+				if okH and h ~= nil then return t end
+			end
+		end
+		return nil
+	end
+
+	-- inimigos vivos da partida + dummies de treino dentro do alcance
+	local function snapTargets(myPos, reach)
+		local out = {}
+		local list = enemyPlayers()
+		if list ~= nil then
+			for i = 1, #list do
+				local ch = getCharacter(list[i])
+				if ch ~= nil then
+					local hrp = ch:FindFirstChild("HumanoidRootPart")
+					if hrp ~= nil then
+						local d = (hrp.Position - myPos).Magnitude
+						if d <= reach then
+							out[#out + 1] = { ch = ch, d = d }
+						end
+					end
+				end
+			end
+		end
+		if cfg().Dummies == true then
+			local folder = Workspace:FindFirstChild("Dummies")
+			if folder ~= nil then
+				local ok, ds = pcall(function() return folder:GetChildren() end)
+				if ok and type(ds) == "table" then
+					for i = 1, #ds do
+						local m = ds[i]
+						if m:IsA("Model") then
+							local hum = m:FindFirstChildOfClass("Humanoid")
+							local hrp = m:FindFirstChild("HumanoidRootPart")
+							if hum ~= nil and hrp ~= nil and hum.Health > 0 then
+								local d = (hrp.Position - myPos).Magnitude
+								if d <= reach then
+									out[#out + 1] = { ch = m, d = d }
+								end
+							end
+						end
+					end
+				end
+			end
+		end
+		table.sort(out, function(a, b) return a.d < b.d end)
+		return out
+	end
+
+	local function restoreRealCF(hrp)
+		if hrp ~= nil and realState.origCF ~= nil then
+			pcall(function()
+				hrp.CFrame = realState.origCF
+				hrp.AssemblyLinearVelocity = Vector3.new(0, 0, 0)
+				hrp.AssemblyAngularVelocity = Vector3.new(0, 0, 0)
+			end)
+		end
+	end
+
+	local function snapTo(hrp, thrp, idx)
+		local off = SNAP_OFFSETS[idx] or SNAP_OFFSETS[1]
+		local cf = thrp.CFrame * CFrame.new(off[1], off[2], off[3])
+		pcall(function()
+			hrp.CFrame = cf
+			hrp.AssemblyLinearVelocity = Vector3.new(0, 0, 0)
+			hrp.AssemblyAngularVelocity = Vector3.new(0, 0, 0)
+		end)
+	end
+
+	local function realStep()
+		local c = cfg()
+		local now = os.clock()
+		local char = LocalPlayer.Character
+		local hrp, hum = nil, nil
+		if char ~= nil then
+			hrp = char:FindFirstChild("HumanoidRootPart")
+			hum = char:FindFirstChildOfClass("Humanoid")
+		end
+		local alive = hum ~= nil and hum.Health > 0 and hrp ~= nil
+		local bomb = nil
+		if alive then bomb = bombToolOf(char) end
+
+		if realState.active then
+			if not alive then
+				realState.active = false
+				realState.origCF = nil
+				realState.target = nil
+				return
+			end
+			if bomb == nil then
+				-- a bomba saiu do nosso personagem: o passe registrou
+				restoreRealCF(hrp)
+				realState.active = false
+				realState.origCF = nil
+				realState.target = nil
+				realState.nextTry = now + 0.3
+				G14.snapOk = (G14.snapOk or 0) + 1
+				return
+			end
+			local tch = realState.target
+			local thrp = nil
+			if tch ~= nil and tch.Parent ~= nil then
+				local th = tch:FindFirstChildOfClass("Humanoid")
+				if th ~= nil and th.Health > 0 then
+					thrp = tch:FindFirstChild("HumanoidRootPart")
+				end
+			end
+			if thrp == nil or now >= realState.untilT then
+				restoreRealCF(hrp)
+				realState.active = false
+				realState.origCF = nil
+				realState.target = nil
+				realState.nextTry = now + 0.8
+				return
+			end
+			realState.step = realState.step + 1
+			snapTo(hrp, thrp, ((realState.step - 1) % #SNAP_OFFSETS) + 1)
+			return
+		end
+
+		if c.Enabled ~= true or c.Real == false then return end
+		if not alive or bomb == nil then return end
+		if now < realState.nextTry then return end
+		local reach = tonumber(c.RealRange) or 10
+		if reach < 2 then reach = 2 elseif reach > 40 then reach = 40 end
+		local tg = snapTargets(hrp.Position, reach)
+		if #tg == 0 then return end
+		local tch = tg[1].ch
+		local thrp = tch:FindFirstChild("HumanoidRootPart")
+		if thrp == nil then return end
+		realState.active = true
+		realState.origCF = hrp.CFrame
+		realState.target = tch
+		realState.untilT = now + SNAP_WINDOW
+		realState.step = 1
+		snapTo(hrp, thrp, 1)
+	end
+
 	local function step()
 		if G14.dead then return end
 		pcall(espFrame)
+		pcall(realStep)
+		G14.realActive = realState.active
 		local now = os.clock()
 		if now - G14.lastScan < 0.2 then return end
 		G14.lastScan = now
@@ -10923,6 +11107,16 @@ end)()
 			pcall(destroyEspObj, plr)
 		end
 		G14.espCount = 0
+		if realState.active and realState.origCF ~= nil then
+			local ch = LocalPlayer.Character
+			local hrp = nil
+			if ch ~= nil then hrp = ch:FindFirstChild("HumanoidRootPart") end
+			restoreRealCF(hrp)
+		end
+		realState.active = false
+		realState.origCF = nil
+		realState.target = nil
+		G14.realActive = false
 		for i = 1, #G14.conns do
 			pcall(function() G14.conns[i]:Disconnect() end)
 		end
@@ -14071,6 +14265,13 @@ end)()
 		return s
 	end
 
+	local function realRangeNow()
+		local r = tonumber(Config.G14Hit.RealRange) or 10
+		r = math.floor(r + 0.5)
+		if r < 3 then r = 3 elseif r > 30 then r = 30 end
+		return r
+	end
+
 	section(PageTB, "Hitbox expander")
 
 	toggle(PageTB, "Ativar hitbox expander", Config.G14Hit.Enabled == true, function(v)
@@ -14089,7 +14290,17 @@ end)()
 		Config.G14Hit.Outline = v
 	end)
 
-	hint("Expande no teu cliente as mesmas partes que o jogo reconhece como hitbox: membros R6 (Humanoid:GetLimb) e o Handle da bomba. A original fica invisivel e um clone visual do tamanho normal segura a aparencia. Local-only: nao replica pro servidor (o passe da bomba e validado la), sem hook e sem remote.", 64)
+	toggle(PageTB, "Passe real (snap no servidor)", Config.G14Hit.Real ~= false, function(v)
+		Config.G14Hit.Real = v
+	end)
+
+	slider(PageTB, "Alcance do passe real", 3, 30, 1, realRangeNow(), " studs", function(v)
+		Config.G14Hit.RealRange = math.floor(v + 0.5)
+	end)
+
+	hint("Expande no teu cliente as mesmas partes que o jogo reconhece como hitbox: membros R6 (Humanoid:GetLimb) e o Handle da bomba. A original fica invisivel e um clone visual do tamanho normal segura a aparencia. A expansao em si e local: nao replica pro servidor (o passe da bomba e validado la), sem hook e sem remote.", 64)
+
+	hint("Passe real: com a bomba na mao, quando um inimigo (ou dummy) entra no alcance o script poe teu personagem em cima dele por ~0,2s. O jogo replica teu HRP pro servidor (CharacterReplicator.UpdateCFrame) e o BombHandle encosta no corpo dele la, registrando o passe; depois volta pro lugar. E teleporte visivel pro servidor/outros clientes — funciona, mas nao e indetectavel.", 76)
 
 	section(PageTB, "ESP (so na partida / inimigos)")
 
@@ -14138,6 +14349,11 @@ end)()
 				local parts = {}
 				if c and c.Enabled == true then
 					parts[#parts + 1] = string.format("hitbox %dx: %d", scaleNow(), g.tracked or 0)
+					if c.Real ~= false then
+						parts[#parts + 1] = "snap " .. tostring(g.snapOk or 0)
+					else
+						parts[#parts + 1] = "snap off"
+					end
 				else
 					parts[#parts + 1] = "hitbox desligado"
 				end
