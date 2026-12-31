@@ -184,6 +184,10 @@ end)()
 -- ESP da trajetoria prevista da bola (ShotMath.Position). Global pelo
 -- mesmo motivo do G10/G11/G12 (teto de 200 locals).
 NYX_IS_G13 = game.PlaceId == 79977242861563
+-- Jogo 14: Timebomb Duels [Alpha] (placeId 11379739543): hitbox expander
+-- local nas hitboxes que o jogo reconhece (membros R6 + Handle da bomba).
+-- Global pelo mesmo motivo do G10..G13 (teto de 200 locals).
+NYX_IS_G14 = game.PlaceId == 11379739543
 
 while not Camera do
 	task.wait(0.1)
@@ -381,6 +385,24 @@ local Config = {
 	G13Traj = {
 		Enabled = true,
 		Mark    = true,
+	},
+	-- Jogo 14 (Timebomb Duels): hitbox expander local nas hitboxes que o
+	-- jogo reconhece (membros R6 via Humanoid:GetLimb + Handle de Tool,
+	-- ex. BombHandle). So no cliente: nao replica pro servidor.
+	G14Hit = {
+		Enabled  = false,
+		Scale    = 6,
+		Dummies  = true,
+		Outline  = false,
+	},
+	-- Jogo 14: ESP so na partida (Status InDuel/InFFA) e so inimigos
+	-- (lado oposto da arena no duelo; todo mundo menos eu no FFA).
+	G14Esp = {
+		Enabled   = false,
+		Box       = true,
+		Tracer    = true,
+		Highlight = false,
+		Info      = true,
 	},
 	-- nil = detecta sozinho pelo cutout/insets.
 	-- Se em outro aparelho continuar torto, fixe o valor.
@@ -10290,7 +10312,647 @@ end)()
 	end
 end)()
 
+--══════════════════════════════════════════════════════════════════════
+-- JOGO 14 (placeId 11379739543): Timebomb Duels [Alpha] — hitbox expander
+--   Dump do cliente: personagens R6 em workspace.Characters (Head/Torso/
+--   Left Arm/Right Arm/Left Leg/Right Leg + HumanoidRootPart + FakeRoot).
+--   A regra de hitbox do proprio jogo (CharacterAppearanceController
+--   .isHitbox) e: filho direto do character com Humanoid:GetLimb(part)
+--   ~= Enum.Limb.Unknown, ou parte filha de Tool com "Handle" no nome
+--   (BombHandle). O "Show Hitbox Outlines" do jogo desenha o contorno
+--   nessas mesmas partes (jogador + bomba).
+--   O passe da bomba e do servidor: nao ha remote de passe no dump (o
+--   cliente so manda a propria posicao no CharacterReplicator.UpdateCFrame
+--   a 60Hz e o server replica pros outros). O expander e 100% local:
+--     - escala o Size das partes-hitbox dos OUTROS jogadores (x fator)
+--       e deixa a original invisivel, sem colisao/query/touch e massless;
+--     - cria um clone visual "<Nome>_Visual" do tamanho original, soldado
+--       na parte escalada (WeldConstraint), pro avatar e a bomba nao mudarem;
+--     - so propriedades locais: nada disso replica pro servidor, sem hook,
+--       sem remote e sem tocar no proprio personagem.
+--   Restaura tudo ao desligar, na morte (antes do ragdoll clonar o
+--   character) e quando a parte sai do personagem (Tool desequipada).
+--   HumanoidRootPart/FakeRoot intactos (nao sao hitbox no jogo). Contorno
+--   opcional = BoxHandleAdornment no gethui/CoreGui.
+--   ESP: so com o jogador NA PARTIDA (player.Data Status = InDuel/InFFA)
+--   e so inimigos: no duelo, slots do lado oposto da arena (Slots.Left/
+--   Right -> Data.Alive=true -> Data.Player.Value); no FFA (arena com tag
+--   "FFA"), os outros players com Status="InFFA" e ActiveArena.Value ==
+--   a minha arena. Box/Tracer/Highlight/Nome+distancia (Drawing).
+--══════════════════════════════════════════════════════════════════════
+;(function()
+	if not NYX_IS_G14 then return end
+
+	local G14 = {
+		dead = false,
+		conns = {},
+		entries = {},
+		watched = {},
+		esp = {},
+		espCount = 0,
+		lastScan = -10,
+		tracked = 0,
+		note = "",
+	}
+	_G.__NyxG14 = G14
+
+	-- o clone visual fica so com o que desenha (decal/mesh/surface)
+	local KEEP = {
+		Decal = true,
+		Texture = true,
+		SurfaceAppearance = true,
+		SpecialMesh = true,
+		FileMesh = true,
+	}
+
+	local function cfg()
+		local c = Config.G14Hit
+		if type(c) ~= "table" then
+			c = { Enabled = false, Scale = 6, Dummies = true, Outline = false }
+			Config.G14Hit = c
+		end
+		return c
+	end
+
+	local function espCfg()
+		local e = Config.G14Esp
+		if type(e) ~= "table" then
+			e = { Enabled = false, Box = true, Tracer = true, Highlight = false, Info = true }
+			Config.G14Esp = e
+		end
+		return e
+	end
+
+	local function guiParent()
+		local ok, h = pcall(function() return gethui and gethui() end)
+		if ok and h then return h end
+		local ok2, cg = pcall(function() return game:GetService("CoreGui") end)
+		if ok2 and cg then return cg end
+		return Workspace.CurrentCamera
+	end
+
+	-- mesma regra do isHitbox do jogo (CharacterAppearanceController)
+	local function isHitboxPart(part, character)
+		local parent = part.Parent
+		if parent == character then
+			local hum = character:FindFirstChildOfClass("Humanoid")
+			if hum == nil then return false end
+			local ok, limb = pcall(function() return hum:GetLimb(part) end)
+			return ok and limb ~= Enum.Limb.Unknown
+		end
+		if parent ~= nil and parent:IsA("Tool") then
+			return string.find(part.Name, "Handle", 1, true) ~= nil
+		end
+		return false
+	end
+
+	-- tira do clone joints, constraints, attachments, emissores, sons e UI:
+	-- um Motor6D/constraint copiado continuaria ativo sobre as partes originais
+	local function stripClone(vis)
+		local ok, list = pcall(function() return vis:GetDescendants() end)
+		if not ok or type(list) ~= "table" then return end
+		for i = #list, 1, -1 do
+			local d = list[i]
+			if not KEEP[d.ClassName] then
+				pcall(function() d:Destroy() end)
+			end
+		end
+	end
+
+	local function makeBox(part, e)
+		local ok, box = pcall(function()
+			local b = Instance.new("BoxHandleAdornment")
+			b.Name = "NyxG14Box"
+			b.Adornee = part
+			b.AlwaysOnTop = true
+			b.ZIndex = 5
+			b.Color3 = Color3.fromRGB(255, 70, 70)
+			b.Transparency = 0.65
+			b.Size = part.Size + Vector3.new(0.06, 0.06, 0.06)
+			b.Parent = guiParent()
+			return b
+		end)
+		if ok then e.box = box end
+	end
+
+	local function applyEntry(part, e, k)
+		e.scale = k
+		pcall(function()
+			part.Size = e.origSize * k
+			part.Transparency = 1
+			part.CanCollide = false
+			part.CanTouch = false
+			part.CanQuery = false
+			part.Massless = true
+			part.CastShadow = false
+		end)
+	end
+
+	local function restoreEntry(part, e)
+		if e.box ~= nil then
+			pcall(function() e.box:Destroy() end)
+			e.box = nil
+		end
+		if e.vis ~= nil then
+			pcall(function() e.vis:Destroy() end)
+			e.vis = nil
+		end
+		pcall(function()
+			part.Size = e.origSize
+			part.Transparency = e.origTransparency
+			part.CanCollide = e.origCanCollide
+			part.CanTouch = e.origCanTouch
+			part.CanQuery = e.origCanQuery
+			part.Massless = e.origMassless
+			part.CastShadow = e.origCastShadow
+		end)
+	end
+
+	local function restoreChar(char)
+		for part, e in pairs(G14.entries) do
+			if e.char == char then
+				restoreEntry(part, e)
+				G14.entries[part] = nil
+			end
+		end
+	end
+
+	local function expandPart(part, character, k)
+		if G14.entries[part] ~= nil then return end
+		local okS, origSize = pcall(function() return part.Size end)
+		if not okS or typeof(origSize) ~= "Vector3" then return end
+		local e = {
+			char = character,
+			origSize = origSize,
+			origTransparency = part.Transparency,
+			origCanCollide = part.CanCollide,
+			origCanTouch = part.CanTouch,
+			origCanQuery = part.CanQuery,
+			origMassless = part.Massless,
+			origCastShadow = part.CastShadow,
+			vis = nil,
+			box = nil,
+			scale = k,
+		}
+		local okC, vis = pcall(function() return part:Clone() end)
+		if okC and vis ~= nil and vis:IsA("BasePart") then
+			stripClone(vis)
+			vis.Name = part.Name .. "_Visual"
+			vis.Anchored = false
+			vis.CanCollide = false
+			vis.CanTouch = false
+			vis.CanQuery = false
+			vis.Massless = true
+			vis.CastShadow = e.origCastShadow == true
+			vis.Transparency = e.origTransparency
+			local okP = pcall(function()
+				vis.CFrame = part.CFrame
+				vis.Parent = character
+			end)
+			local okW = false
+			if okP then
+				okW = pcall(function()
+					local w = Instance.new("WeldConstraint")
+					w.Name = "NyxG14Visual"
+					w.Part0 = part
+					w.Part1 = vis
+					w.Parent = vis
+				end)
+			end
+			if okW then
+				e.vis = vis
+			else
+				pcall(function() vis:Destroy() end)
+			end
+		end
+		G14.entries[part] = e
+		applyEntry(part, e, k)
+	end
+
+	-- os OUTROS jogadores de workspace.Characters (+ dummies de treino em
+	-- workspace.Dummies, se ligado). O proprio personagem nunca entra.
+	local function eachTarget(fn, wantDummies)
+		local cf = Workspace:FindFirstChild("Characters")
+		if cf ~= nil then
+			local okC, list = pcall(function() return cf:GetChildren() end)
+			if okC and type(list) == "table" then
+				for i = 1, #list do
+					local m = list[i]
+					if m:IsA("Model") then
+						local plr = Players:GetPlayerFromCharacter(m)
+						if plr ~= nil and plr ~= LocalPlayer then fn(m) end
+					end
+				end
+			end
+		end
+		if wantDummies then
+			local d = Workspace:FindFirstChild("Dummies")
+			if d ~= nil then
+				local okD, list = pcall(function() return d:GetChildren() end)
+				if okD and type(list) == "table" then
+					for i = 1, #list do
+						local m = list[i]
+						if m:IsA("Model") and m:FindFirstChildOfClass("Humanoid") ~= nil then fn(m) end
+					end
+				end
+			end
+		end
+	end
+
+	local function isValidEntry(part, e, wantDummies)
+		local char = e.char
+		if char == nil or char.Parent == nil then return false end
+		if part.Parent == nil or not part:IsDescendantOf(char) then return false end
+		local holder = char.Parent
+		local okTarget = false
+		if holder == Workspace:FindFirstChild("Characters") then
+			local plr = Players:GetPlayerFromCharacter(char)
+			okTarget = plr ~= nil and plr ~= LocalPlayer
+		elseif wantDummies then
+			local d = Workspace:FindFirstChild("Dummies")
+			okTarget = d ~= nil and holder == d
+		end
+		if not okTarget then return false end
+		local hum = char:FindFirstChildOfClass("Humanoid")
+		if hum == nil or hum.Health <= 0 then return false end
+		return isHitboxPart(part, char)
+	end
+
+	-- Humanoid.Died: restaura na hora, antes do CreateDeathRagdoll clonar
+	-- o character (o ragdoll e feito com p54:Clone() no cliente)
+	local function hookChar(char)
+		local hum = char:FindFirstChildOfClass("Humanoid")
+		if hum == nil then return end
+		local rec = G14.watched[char]
+		if rec ~= nil then
+			if rec.hum == hum and rec.conn ~= nil then return end
+			if rec.conn ~= nil then pcall(function() rec.conn:Disconnect() end) end
+		end
+		local ok, conn = pcall(function()
+			return hum.Died:Connect(function()
+				pcall(restoreChar, char)
+			end)
+		end)
+		G14.watched[char] = { hum = hum, conn = (ok and conn) or nil }
+	end
+
+	local function refresh()
+		local c = cfg()
+		if G14.dead or c.Enabled ~= true then
+			for part, e in pairs(G14.entries) do
+				restoreEntry(part, e)
+				G14.entries[part] = nil
+			end
+			G14.tracked = 0
+			return
+		end
+		local k = tonumber(c.Scale) or 6
+		k = math.floor(k + 0.5)
+		if k < 2 then k = 2 elseif k > 15 then k = 15 end
+		local wantOutline = c.Outline == true
+		local wantDummies = c.Dummies == true
+
+		-- entradas atuais: valida, reaplica a escala e o contorno
+		for part, e in pairs(G14.entries) do
+			local okV, valid = pcall(isValidEntry, part, e, wantDummies)
+			if okV and valid then
+				if e.scale ~= k then applyEntry(part, e, k) end
+				if wantOutline then
+					if e.box == nil then makeBox(part, e) end
+					if e.box ~= nil then
+						pcall(function() e.box.Size = part.Size + Vector3.new(0.06, 0.06, 0.06) end)
+					end
+				elseif e.box ~= nil then
+					pcall(function() e.box:Destroy() end)
+					e.box = nil
+				end
+			else
+				restoreEntry(part, e)
+				G14.entries[part] = nil
+			end
+		end
+
+		-- watched: solta conexao de character que sumiu
+		for char, rec in pairs(G14.watched) do
+			if char.Parent == nil then
+				if rec.conn ~= nil then pcall(function() rec.conn:Disconnect() end) end
+				G14.watched[char] = nil
+			end
+		end
+
+		-- personagens alvo: expande o que ainda nao esta na tabela
+		eachTarget(function(char)
+			if G14.watched[char] == nil then hookChar(char) end
+			local hum = char:FindFirstChildOfClass("Humanoid")
+			if hum == nil or hum.Health <= 0 then return end
+			local okD, list = pcall(function() return char:GetDescendants() end)
+			if not okD or type(list) ~= "table" then return end
+			for i = 1, #list do
+				local p = list[i]
+				if G14.entries[p] == nil and p:IsA("BasePart") and isHitboxPart(p, char) then
+					expandPart(p, char, k)
+				end
+			end
+		end, wantDummies)
+
+		local n = 0
+		for _ in pairs(G14.entries) do n = n + 1 end
+		G14.tracked = n
+	end
+
+	--───────────────────────── ESP (so na partida) ──────────────────────
+	-- Estado replicado que o proprio jogo usa:
+	--   player.Data (filho do Player): atributo Status = "None"/"InDuel"/
+	--     "InFFA"; ObjectValue ActiveArena (arena atual); ObjectValue Slot
+	--     (assento do duelo -> slot.Parent e "Left" ou "Right").
+	--   arena (workspace.Arenas, tag "Arena"): tag "FFA" no modo FFA;
+	--     Slots.Left["1".."4"]/Right -> Data (attr Alive, ObjectValue Player).
+	local ESP_RED = Color3.fromRGB(255, 70, 70)
+
+	local function hasFFATag(arena)
+		local ok, r = pcall(function() return arena:HasTag("FFA") end)
+		return ok and r == true
+	end
+
+	-- nil = fora da partida; {} = na partida sem inimigo vivo
+	local function enemyPlayers()
+		local meData = LocalPlayer:FindFirstChild("Data")
+		if meData == nil then return nil end
+		local status = meData:GetAttribute("Status")
+		if status ~= "InDuel" and status ~= "InFFA" then return nil end
+		local av = meData:FindFirstChild("ActiveArena")
+		local arena = nil
+		if av ~= nil then arena = av.Value end
+		if arena == nil then return nil end
+
+		local list = {}
+		local seen = {}
+		local function add(plr)
+			if plr ~= nil and plr ~= LocalPlayer and not seen[plr] then
+				seen[plr] = true
+				list[#list + 1] = plr
+			end
+		end
+
+		if status == "InFFA" or hasFFATag(arena) then
+			for _, plr in ipairs(Players:GetPlayers()) do
+				local d = plr:FindFirstChild("Data")
+				if d ~= nil and d:GetAttribute("Status") == "InFFA" then
+					local pav = d:FindFirstChild("ActiveArena")
+					if pav ~= nil and pav.Value == arena then add(plr) end
+				end
+			end
+			return list
+		end
+
+		-- duelo: slots do lado oposto
+		local sv = meData:FindFirstChild("Slot")
+		local mySlot = nil
+		if sv ~= nil then mySlot = sv.Value end
+		local mySide = nil
+		if mySlot ~= nil and mySlot.Parent ~= nil then mySide = mySlot.Parent.Name end
+		if mySide ~= "Left" and mySide ~= "Right" then return list end
+		local enemySide = (mySide == "Left") and "Right" or "Left"
+		local slots = arena:FindFirstChild("Slots")
+		local side = nil
+		if slots ~= nil then side = slots:FindFirstChild(enemySide) end
+		if side == nil then return list end
+		for _, slot in ipairs(side:GetChildren()) do
+			local sd = slot:FindFirstChild("Data")
+			if sd ~= nil and sd:GetAttribute("Alive") == true then
+				local pv = sd:FindFirstChild("Player")
+				if pv ~= nil then add(pv.Value) end
+			end
+		end
+		return list
+	end
+
+	local function destroyEspObj(plr)
+		local obj = G14.esp[plr]
+		if obj == nil then return end
+		if obj.box ~= nil then pcall(function() obj.box:Remove() end) end
+		if obj.tracer ~= nil then pcall(function() obj.tracer:Remove() end) end
+		if obj.info ~= nil then pcall(function() obj.info:Remove() end) end
+		if obj.hl ~= nil then pcall(function() obj.hl:Destroy() end) end
+		G14.esp[plr] = nil
+	end
+
+	local function makeEspObj(plr)
+		local obj = {}
+		pcall(function()
+			local b = Drawing.new("Square")
+			b.Thickness = 1
+			b.Filled = false
+			b.Color = ESP_RED
+			b.Visible = false
+			obj.box = b
+			local t = Drawing.new("Line")
+			t.Thickness = 1
+			t.Color = ESP_RED
+			t.Visible = false
+			obj.tracer = t
+			local i = Drawing.new("Text")
+			i.Size = 13
+			i.Center = false
+			i.Outline = true
+			i.OutlineColor = Color3.fromRGB(0, 0, 0)
+			i.Color = ESP_RED
+			i.Text = ""
+			i.Visible = false
+			obj.info = i
+		end)
+		local okH, hl = pcall(function()
+			local h = Instance.new("Highlight")
+			h.Name = "NyxG14HL"
+			h.FillColor = ESP_RED
+			h.OutlineColor = ESP_RED
+			h.FillTransparency = 1
+			h.OutlineTransparency = 0
+			h.DepthMode = Enum.HighlightDepthMode.AlwaysOnTop
+			h.Enabled = false
+			h.Parent = guiParent()
+			return h
+		end)
+		if okH then obj.hl = hl end
+		G14.esp[plr] = obj
+		return obj
+	end
+
+	-- box pela silhueta do corpo: pula as partes escaladas pelo hitbox
+	-- expander (G14.entries) e usa os clones visuais *_Visual no lugar
+	local function g14Bounds(char)
+		local minX, minY = math.huge, math.huge
+		local maxX, maxY = -math.huge, -math.huge
+		local found = false
+		local okC, parts = pcall(function() return char:GetChildren() end)
+		if not okC or type(parts) ~= "table" then return nil end
+		for i = 1, #parts do
+			local part = parts[i]
+			if part:IsA("BasePart") and G14.entries[part] == nil then
+				local cf = part.CFrame
+				local half = part.Size * 0.5
+				for _, sx in ipairs({ -1, 1 }) do
+					for _, sy in ipairs({ -1, 1 }) do
+						for _, sz in ipairs({ -1, 1 }) do
+							local world = cf * Vector3.new(sx * half.X, sy * half.Y, sz * half.Z)
+							local sp = Camera:WorldToViewportPoint(world)
+							if sp.Z > 0 then
+								found = true
+								if sp.X < minX then minX = sp.X end
+								if sp.X > maxX then maxX = sp.X end
+								if sp.Y < minY then minY = sp.Y end
+								if sp.Y > maxY then maxY = sp.Y end
+							end
+						end
+					end
+				end
+			end
+		end
+		if not found then return nil end
+		return minX, minY, maxX, maxY
+	end
+
+	local function espFrame()
+		local e = espCfg()
+		local on = e.Enabled == true
+		local list = nil
+		if on then list = enemyPlayers() end
+
+		local targets = {}
+		if list ~= nil then
+			for i = 1, #list do
+				local plr = list[i]
+				local ch = getCharacter(plr)
+				if ch ~= nil then targets[plr] = ch end
+			end
+		end
+
+		for plr, obj in pairs(G14.esp) do
+			if targets[plr] == nil then
+				if obj.box ~= nil then obj.box.Visible = false end
+				if obj.tracer ~= nil then obj.tracer.Visible = false end
+				if obj.info ~= nil then obj.info.Visible = false end
+				if obj.hl ~= nil then obj.hl.Enabled = false end
+			end
+		end
+
+		if list == nil then
+			G14.espCount = 0
+			return
+		end
+
+		local n = 0
+		local vp = Camera.ViewportSize
+		for plr, ch in pairs(targets) do
+			local obj = G14.esp[plr]
+			if obj == nil then obj = makeEspObj(plr) end
+			n = n + 1
+
+			local minX, minY, maxX, maxY = g14Bounds(ch)
+			if e.Box == true and minX ~= nil and obj.box ~= nil then
+				obj.box.Position = toDraw(Vector2.new(minX, minY))
+				obj.box.Size = Vector2.new(maxX - minX, maxY - minY)
+				obj.box.Visible = true
+			elseif obj.box ~= nil then
+				obj.box.Visible = false
+			end
+
+			local head = ch:FindFirstChild("Head") or ch:FindFirstChild("HumanoidRootPart")
+			local sp, okS = nil, false
+			if head ~= nil then sp, okS = worldToScreen(head.Position, false) end
+			if e.Tracer == true and okS and sp ~= nil and obj.tracer ~= nil then
+				obj.tracer.From = toDraw(Vector2.new(vp.X * 0.5, vp.Y))
+				obj.tracer.To = toDraw(sp)
+				obj.tracer.Visible = true
+			elseif obj.tracer ~= nil then
+				obj.tracer.Visible = false
+			end
+
+			if e.Info == true and minX ~= nil and obj.info ~= nil then
+				local root = ch:FindFirstChild("HumanoidRootPart") or head
+				local dist = 0
+				if root ~= nil then
+					dist = (root.Position - Camera.CFrame.Position).Magnitude
+				end
+				obj.info.Text = string.format("%s | %dm", plr.Name, math.floor(dist + 0.5))
+				obj.info.Position = toDraw(Vector2.new(minX, minY - 15))
+				obj.info.Visible = true
+			elseif obj.info ~= nil then
+				obj.info.Visible = false
+			end
+
+			if e.Highlight == true and obj.hl ~= nil then
+				if obj.hl.Adornee ~= ch then obj.hl.Adornee = ch end
+				obj.hl.Enabled = true
+			elseif obj.hl ~= nil then
+				obj.hl.Enabled = false
+			end
+		end
+		G14.espCount = n
+	end
+
+	local function step()
+		if G14.dead then return end
+		pcall(espFrame)
+		local now = os.clock()
+		if now - G14.lastScan < 0.2 then return end
+		G14.lastScan = now
+		local ok, err = pcall(refresh)
+		if ok then
+			G14.note = ""
+		else
+			G14.note = tostring(err)
+		end
+	end
+
+	function G14.onFrame()
+		step()
+	end
+
+	function G14.shutdown()
+		G14.dead = true
+		for part, e in pairs(G14.entries) do
+			restoreEntry(part, e)
+			G14.entries[part] = nil
+		end
+		for char, rec in pairs(G14.watched) do
+			if rec.conn ~= nil then pcall(function() rec.conn:Disconnect() end) end
+			G14.watched[char] = nil
+		end
+		for plr in pairs(G14.esp) do
+			pcall(destroyEspObj, plr)
+		end
+		G14.espCount = 0
+		for i = 1, #G14.conns do
+			pcall(function() G14.conns[i]:Disconnect() end)
+		end
+		G14.conns = {}
+		G14.tracked = 0
+	end
+
+	-- character entrou/saiu: forca refresh no proximo frame / restaura
+	local okC1, c1 = pcall(function()
+		return Workspace.Characters.ChildAdded:Connect(function() G14.lastScan = -10 end)
+	end)
+	if okC1 and c1 then G14.conns[#G14.conns + 1] = c1 end
+	local okC2, c2 = pcall(function()
+		return Workspace.Characters.ChildRemoved:Connect(function(m) pcall(restoreChar, m) end)
+	end)
+	if okC2 and c2 then G14.conns[#G14.conns + 1] = c2 end
+	local okC3, c3 = pcall(function()
+		return Players.PlayerRemoving:Connect(function(plr) pcall(destroyEspObj, plr) end)
+	end)
+	if okC3 and c3 then G14.conns[#G14.conns + 1] = c3 end
+end)()
+
 local function onFrame()
+	if NYX_IS_G14 then
+		-- jogo 14: hitbox expander + ESP de inimigos rodam no tick do _G.__NyxG14
+		pcall(detectDrawOffset)
+		local g14 = rawget(_G, "__NyxG14")
+		if g14 then pcall(g14.onFrame) end
+		return
+	end
 	if NYX_IS_G13 then
 		-- jogo 13: auto chute/defesa e ESP da bola rodam no tick do _G.__NyxG13
 		local g13 = rawget(_G, "__NyxG13")
@@ -10417,7 +11079,7 @@ if IS_G12 then pcall(function()
 	if g and g.ensure then g.ensure() end
 end) end
 local hookedOk = false
-if not IS_G7 and not NYX_IS_G10 and not NYX_IS_G11 and not NYX_IS_G13 and hookmetamethod and getnamecallmethod and ((IS_G2 and Workspace.Spherecast) or Workspace.Raycast or IS_G9) then
+if not IS_G7 and not NYX_IS_G10 and not NYX_IS_G11 and not NYX_IS_G13 and not NYX_IS_G14 and hookmetamethod and getnamecallmethod and ((IS_G2 and Workspace.Spherecast) or Workspace.Raycast or IS_G9) then
 	pcall(function()
 		local oldName
 		oldName = hookmetamethod(game, "__namecall", function(self, ...)
@@ -10684,7 +11346,7 @@ if not IS_G7 and not NYX_IS_G10 and not NYX_IS_G11 and not NYX_IS_G13 and hookme
 		hookedOk = true
 	end)
 end
-if not IS_G7 and not IS_G8 and not NYX_IS_G10 and not NYX_IS_G11 and not NYX_IS_G13 and not hookedOk and hookfunction and ((IS_G2 and Workspace.Spherecast) or Workspace.Raycast) then
+if not IS_G7 and not IS_G8 and not NYX_IS_G10 and not NYX_IS_G11 and not NYX_IS_G13 and not NYX_IS_G14 and not hookedOk and hookfunction and ((IS_G2 and Workspace.Spherecast) or Workspace.Raycast) then
 	pcall(function()
 		if IS_G9 then
 			if G9.remoteThrow then
@@ -11072,6 +11734,10 @@ local function closeUI()
 	if NYX_IS_G13 then
 		local g13 = rawget(_G, "__NyxG13")
 		if g13 and g13.shutdown then pcall(g13.shutdown) end
+	end
+	if NYX_IS_G14 then
+		local g14 = rawget(_G, "__NyxG14")
+		if g14 and g14.shutdown then pcall(g14.shutdown) end
 	end
 	if g3FireBtnConn then pcall(function() g3FireBtnConn:Disconnect() end) end
 	if g3MouseConn then pcall(function() g3MouseConn:Disconnect() end) end
@@ -11855,7 +12521,7 @@ end)
 -- os ~200 locals do chunk principal; no G7 (Make Anything), G8 (luta +
 -- craft) e G9 (adagas) não cria nada.
 ;(function()
-if IS_G7 or IS_G8 or IS_G9 or NYX_IS_G10 or NYX_IS_G11 or NYX_IS_G12 or NYX_IS_G13 then return end
+if IS_G7 or IS_G8 or IS_G9 or NYX_IS_G10 or NYX_IS_G11 or NYX_IS_G12 or NYX_IS_G13 or NYX_IS_G14 then return end
 
 local PageAimbot = newTab("Aimbot", "Aimbot")
 local PageESP    = newTab("ESP", "ESP")
@@ -13366,6 +14032,121 @@ end)()
 				else
 					txt = "aguardando estado da partida..."
 				end
+				if g.note and g.note ~= "" then txt = txt .. " | " .. g.note end
+			end
+			if status.Text ~= txt then status.Text = txt end
+			task.wait(0.25)
+		end
+	end)
+end)()
+
+-- Jogo 14 (Timebomb Duels): aba Timebomb — hitbox expander local
+-- (membros R6 + Handle da bomba dos outros jogadores), contorno opcional
+-- e status.
+;(function()
+	if not NYX_IS_G14 then return end
+
+	local PageTB = newTab("Timebomb14", "Timebomb")
+
+	local function hint(text, h)
+		return new("TextLabel", {
+			Parent           = PageTB,
+			BackgroundTransparency = 1,
+			Size             = UDim2.new(1, 0, 0, h or 40),
+			Text             = text,
+			Font             = FONT,
+			TextSize         = 11,
+			TextColor3       = T.muted,
+			TextXAlignment   = Enum.TextXAlignment.Left,
+			TextYAlignment   = Enum.TextYAlignment.Top,
+			TextWrapped      = true,
+			LayoutOrder      = nextOrder(PageTB),
+		})
+	end
+
+	local function scaleNow()
+		local s = tonumber(Config.G14Hit.Scale) or 6
+		s = math.floor(s + 0.5)
+		if s < 2 then s = 2 elseif s > 15 then s = 15 end
+		return s
+	end
+
+	section(PageTB, "Hitbox expander")
+
+	toggle(PageTB, "Ativar hitbox expander", Config.G14Hit.Enabled == true, function(v)
+		Config.G14Hit.Enabled = v
+	end)
+
+	slider(PageTB, "Tamanho da hitbox", 2, 15, 1, scaleNow(), "x", function(v)
+		Config.G14Hit.Scale = math.floor(v + 0.5)
+	end)
+
+	toggle(PageTB, "Incluir dummies de treino", Config.G14Hit.Dummies ~= false, function(v)
+		Config.G14Hit.Dummies = v
+	end)
+
+	toggle(PageTB, "Contorno nas hitboxes", Config.G14Hit.Outline == true, function(v)
+		Config.G14Hit.Outline = v
+	end)
+
+	hint("Expande no teu cliente as mesmas partes que o jogo reconhece como hitbox: membros R6 (Humanoid:GetLimb) e o Handle da bomba. A original fica invisivel e um clone visual do tamanho normal segura a aparencia. Local-only: nao replica pro servidor (o passe da bomba e validado la), sem hook e sem remote.", 64)
+
+	section(PageTB, "ESP (so na partida / inimigos)")
+
+	toggle(PageTB, "Ativar ESP de inimigos", Config.G14Esp.Enabled == true, function(v)
+		Config.G14Esp.Enabled = v
+	end)
+
+	toggle(PageTB, "Box", Config.G14Esp.Box ~= false, function(v)
+		Config.G14Esp.Box = v
+	end)
+
+	toggle(PageTB, "Tracer", Config.G14Esp.Tracer ~= false, function(v)
+		Config.G14Esp.Tracer = v
+	end)
+
+	toggle(PageTB, "Highlight", Config.G14Esp.Highlight == true, function(v)
+		Config.G14Esp.Highlight = v
+	end)
+
+	toggle(PageTB, "Nome + distancia", Config.G14Esp.Info ~= false, function(v)
+		Config.G14Esp.Info = v
+	end)
+
+	hint("So aparece com voce na partida (Status InDuel/InFFA). No duelo marca o lado oposto da arena (Slots.Left/Right, so com Alive=true); no FFA marca os outros da mesma arena. Fora da partida nao marca ninguem. O box pula as partes escaladas pelo hitbox expander.", 56)
+
+	local status = new("TextLabel", {
+		Parent           = PageTB,
+		BackgroundTransparency = 1,
+		Size             = UDim2.new(1, 0, 0, 32),
+		Text             = "",
+		Font             = FONT,
+		TextSize         = 11,
+		TextColor3       = T.muted,
+		TextXAlignment   = Enum.TextXAlignment.Left,
+		TextYAlignment   = Enum.TextYAlignment.Top,
+		TextWrapped      = true,
+		LayoutOrder      = nextOrder(PageTB),
+	})
+	task.spawn(function()
+		while status.Parent do
+			local g = rawget(_G, "__NyxG14")
+			local txt = ""
+			if g then
+				local c = Config.G14Hit
+				local e = Config.G14Esp
+				local parts = {}
+				if c and c.Enabled == true then
+					parts[#parts + 1] = string.format("hitbox %dx: %d", scaleNow(), g.tracked or 0)
+				else
+					parts[#parts + 1] = "hitbox desligado"
+				end
+				if e and e.Enabled == true then
+					parts[#parts + 1] = "inimigos: " .. tostring(g.espCount or 0)
+				else
+					parts[#parts + 1] = "esp desligado"
+				end
+				txt = table.concat(parts, " | ")
 				if g.note and g.note ~= "" then txt = txt .. " | " .. g.note end
 			end
 			if status.Text ~= txt then status.Text = txt end
