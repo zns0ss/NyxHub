@@ -388,11 +388,12 @@ local Config = {
 	},
 	-- Jogo 14 (Timebomb Duels): hitbox expander nas hitboxes que o jogo
 	-- reconhece (membros R6 via Humanoid:GetLimb + Handle de Tool, ex.
-	-- BombHandle). Reach = hitbox da bomba: com a bomba na mao e o inimigo
-	-- dentro de ReachRange, solta o weld local do BombHandle e leva o handle
-	-- ate o alvo (velocidade limitada); o handle e parte client-owned e o
-	-- CFrame dele replica pro servidor, onde o contato registra o passe,
-	-- sem mover o personagem.
+	-- BombHandle). O hitbox e um clone invisivel maior soldado na parte;
+	-- a parte original nao e tocada (aparencia/colisao ficam iguais).
+	-- Reach = hitbox da bomba: com a bomba na mao e o inimigo dentro de
+	-- ReachRange, o pacote de posicao (CharacterReplicator.UpdateCFrame)
+	-- sai com o CFrame do alvo; o servidor registra o contato e faz o passe
+	-- sem mover o personagem no cliente.
 	G14Hit = {
 		Enabled    = false,
 		Scale      = 6,
@@ -10332,20 +10333,23 @@ end)()
 --   60Hz (so HRP.CFrame) e o personagem do proprio jogador e fisica normal
 --   client-owned (Humanoid default). Size/CanTouch/CanQuery nao replicam
 --   (os "hitbox expander" da comunidade que foram abertos sao so isso:
---   escala local, igual a esta), mas o CFrame de parte client-owned
---   replica pro servidor. O expander local:
---     - escala o Size das partes-hitbox dos OUTROS jogadores (x fator)
---       e deixa a original invisivel, sem colisao/query/touch e massless;
---     - cria um clone visual "<Nome>_Visual" do tamanho original, soldado
---       na parte escalada (WeldConstraint), pro avatar e a bomba nao mudarem;
+--   escala local, igual a esta). Teste ao vivo: escalar as partes de
+--   verdade (mesmo com CanCollide=false) virava parede invisivel no
+--   cliente, e mover o BombHandle local nao registrava passe. O expander
+--   agora e so clone:
+--     - cria um clone "<Nome>_Visual" invisivel, x fator, sem colisao/
+--       query/touch, massless, soldado (WeldConstraint) na parte-hitbox
+--       dos OUTROS jogadores e dos dummies; a parte ORIGINAL nao e tocada
+--       (aparencia, colisao e toque iguais aos do jogo);
 --     - so propriedades locais: nada disso replica pro servidor.
---   Hitbox da bomba (Reach): o BombHandle (filho de Tool com "Handle" no
---   nome, a "bomba" que o Show Hitbox Outlines desenha) e parte
---   client-owned. Com a bomba na mao e um alvo dentro de ReachRange o
---   script tira o weld local (RightGrip), leva o handle ate o HRP do alvo
---   (REACH_SPEED) e devolve pra mao quando nao ha alvo; o CFrame do
---   handle replica e o contato no servidor registra o passe. O personagem
---   nao se move.
+--   Hitbox da bomba (Reach): o unico canal de posicao cliente->servidor
+--   e o UpdateCFrame (UnreliableRemoteEvent): buffer de 19 bytes
+--   = f32 clock + X/Y/Z 24-bit fixos (x128) + 3 f16 do eixo*angulo.
+--   Com a bomba na mao e um alvo dentro de ReachRange, o payload desse
+--   pacote sai com o CFrame do HRP do alvo (hook no FireServer do remote
+--   troca o buffer; se o controller do jogo nao estiver rodando, o pacote
+--   e enviado na mao a ~60Hz). O personagem NAO se move no cliente. Sem
+--   alvo no alcance os pacotes voltam ao normal.
 --   Restaura tudo ao desligar, na morte (antes do ragdoll clonar o
 --   character) e quando a parte sai do personagem (Tool desequipada).
 --   HumanoidRootPart/FakeRoot intactos (nao sao hitbox no jogo). Contorno
@@ -10363,6 +10367,7 @@ end)()
 		dead = false,
 		conns = {},
 		entries = {},
+		clones = {},
 		watched = {},
 		esp = {},
 		espCount = 0,
@@ -10437,53 +10442,48 @@ end)()
 		end
 	end
 
+	-- o contorno usa o clone escalado (o retangulo do hitbox expandido)
 	local function makeBox(part, e)
+		local vis = e.vis
+		if vis == nil or vis.Parent == nil then return end
 		local ok, box = pcall(function()
 			local b = Instance.new("BoxHandleAdornment")
 			b.Name = "NyxG14Box"
-			b.Adornee = part
+			b.Adornee = vis
 			b.AlwaysOnTop = true
 			b.ZIndex = 5
 			b.Color3 = Color3.fromRGB(255, 70, 70)
 			b.Transparency = 0.65
-			b.Size = part.Size + Vector3.new(0.06, 0.06, 0.06)
+			b.Size = vis.Size + Vector3.new(0.06, 0.06, 0.06)
 			b.Parent = guiParent()
 			return b
 		end)
 		if ok then e.box = box end
 	end
 
-	local function applyEntry(part, e, k)
+	-- reeplica o tamanho do clone quando o slider muda (a original intacta)
+	local function applyScale(e, k)
 		e.scale = k
-		pcall(function()
-			part.Size = e.origSize * k
-			part.Transparency = 1
-			part.CanCollide = false
-			part.CanTouch = false
-			part.CanQuery = false
-			part.Massless = true
-			part.CastShadow = false
-		end)
+		local vis = e.vis
+		if vis ~= nil and vis.Parent ~= nil then
+			pcall(function() vis.Size = e.origSize * k end)
+			if e.box ~= nil then
+				pcall(function() e.box.Size = e.origSize * k + Vector3.new(0.06, 0.06, 0.06) end)
+			end
+		end
 	end
 
+	-- a parte original nunca foi alterada: so apaga o clone/contorno
 	local function restoreEntry(part, e)
 		if e.box ~= nil then
 			pcall(function() e.box:Destroy() end)
 			e.box = nil
 		end
 		if e.vis ~= nil then
+			G14.clones[e.vis] = nil
 			pcall(function() e.vis:Destroy() end)
 			e.vis = nil
 		end
-		pcall(function()
-			part.Size = e.origSize
-			part.Transparency = e.origTransparency
-			part.CanCollide = e.origCanCollide
-			part.CanTouch = e.origCanTouch
-			part.CanQuery = e.origCanQuery
-			part.Massless = e.origMassless
-			part.CastShadow = e.origCastShadow
-		end)
 	end
 
 	local function restoreChar(char)
@@ -10495,56 +10495,52 @@ end)()
 		end
 	end
 
+	-- Hitbox = clone invisivel do tamanho original * k, sem colisao/query/
+	-- touch, soldado na parte original. Escalar a propria parte mudava a
+	-- colisao local e virava parede invisivel; aqui a original fica intacta.
 	local function expandPart(part, character, k)
 		if G14.entries[part] ~= nil then return end
 		local okS, origSize = pcall(function() return part.Size end)
 		if not okS or typeof(origSize) ~= "Vector3" then return end
-		local e = {
+		local okC, vis = pcall(function() return part:Clone() end)
+		if not okC or vis == nil or not vis:IsA("BasePart") then return end
+		stripClone(vis)
+		vis.Name = part.Name .. "_Visual"
+		vis.Anchored = false
+		vis.CanCollide = false
+		vis.CanTouch = false
+		vis.CanQuery = false
+		vis.Massless = true
+		vis.CastShadow = false
+		vis.Transparency = 1
+		vis.Size = origSize * k
+		local okP = pcall(function()
+			vis.CFrame = part.CFrame
+			vis.Parent = character
+		end)
+		if not okP then
+			pcall(function() vis:Destroy() end)
+			return
+		end
+		local okW = pcall(function()
+			local w = Instance.new("WeldConstraint")
+			w.Name = "NyxG14Visual"
+			w.Part0 = part
+			w.Part1 = vis
+			w.Parent = vis
+		end)
+		if not okW then
+			pcall(function() vis:Destroy() end)
+			return
+		end
+		G14.entries[part] = {
 			char = character,
 			origSize = origSize,
-			origTransparency = part.Transparency,
-			origCanCollide = part.CanCollide,
-			origCanTouch = part.CanTouch,
-			origCanQuery = part.CanQuery,
-			origMassless = part.Massless,
-			origCastShadow = part.CastShadow,
-			vis = nil,
+			vis = vis,
 			box = nil,
 			scale = k,
 		}
-		local okC, vis = pcall(function() return part:Clone() end)
-		if okC and vis ~= nil and vis:IsA("BasePart") then
-			stripClone(vis)
-			vis.Name = part.Name .. "_Visual"
-			vis.Anchored = false
-			vis.CanCollide = false
-			vis.CanTouch = false
-			vis.CanQuery = false
-			vis.Massless = true
-			vis.CastShadow = e.origCastShadow == true
-			vis.Transparency = e.origTransparency
-			local okP = pcall(function()
-				vis.CFrame = part.CFrame
-				vis.Parent = character
-			end)
-			local okW = false
-			if okP then
-				okW = pcall(function()
-					local w = Instance.new("WeldConstraint")
-					w.Name = "NyxG14Visual"
-					w.Part0 = part
-					w.Part1 = vis
-					w.Parent = vis
-				end)
-			end
-			if okW then
-				e.vis = vis
-			else
-				pcall(function() vis:Destroy() end)
-			end
-		end
-		G14.entries[part] = e
-		applyEntry(part, e, k)
+		G14.clones[vis] = true
 	end
 
 	-- os OUTROS jogadores de workspace.Characters (+ dummies de treino em
@@ -10630,15 +10626,15 @@ end)()
 		local wantOutline = c.Outline == true
 		local wantDummies = c.Dummies == true
 
-		-- entradas atuais: valida, reaplica a escala e o contorno
+		-- entradas atuais: valida, reaplica a escala do clone e o contorno
 		for part, e in pairs(G14.entries) do
 			local okV, valid = pcall(isValidEntry, part, e, wantDummies)
-			if okV and valid then
-				if e.scale ~= k then applyEntry(part, e, k) end
+			if okV and valid and e.vis ~= nil and e.vis.Parent ~= nil then
+				if e.scale ~= k then applyScale(e, k) end
 				if wantOutline then
 					if e.box == nil then makeBox(part, e) end
 					if e.box ~= nil then
-						pcall(function() e.box.Size = part.Size + Vector3.new(0.06, 0.06, 0.06) end)
+						pcall(function() e.box.Size = e.origSize * e.scale + Vector3.new(0.06, 0.06, 0.06) end)
 					end
 				elseif e.box ~= nil then
 					pcall(function() e.box:Destroy() end)
@@ -10685,7 +10681,9 @@ end)()
 	--     (assento do duelo -> slot.Parent e "Left" ou "Right").
 	--   arena (workspace.Arenas, tag "Arena"): tag "FFA" no modo FFA;
 	--     Slots.Left["1".."4"]/Right -> Data (attr Alive, ObjectValue Player).
-	local ESP_RED = Color3.fromRGB(255, 70, 70)
+	-- verde-limao: o contorno de hitbox do jogo e vermelho e o cenario e
+	-- cinza/escuro; verde claro salta aos olhos em qualquer mapa.
+	local ESP_COLOR = Color3.fromRGB(110, 255, 70)
 
 	local function hasFFATag(arena)
 		local ok, r = pcall(function() return arena:HasTag("FFA") end)
@@ -10759,22 +10757,22 @@ end)()
 		local obj = {}
 		pcall(function()
 			local b = Drawing.new("Square")
-			b.Thickness = 1
+			b.Thickness = 2
 			b.Filled = false
-			b.Color = ESP_RED
+			b.Color = ESP_COLOR
 			b.Visible = false
 			obj.box = b
 			local t = Drawing.new("Line")
-			t.Thickness = 1
-			t.Color = ESP_RED
+			t.Thickness = 2
+			t.Color = ESP_COLOR
 			t.Visible = false
 			obj.tracer = t
 			local i = Drawing.new("Text")
-			i.Size = 13
+			i.Size = 14
 			i.Center = false
 			i.Outline = true
 			i.OutlineColor = Color3.fromRGB(0, 0, 0)
-			i.Color = ESP_RED
+			i.Color = ESP_COLOR
 			i.Text = ""
 			i.Visible = false
 			obj.info = i
@@ -10782,8 +10780,8 @@ end)()
 		local okH, hl = pcall(function()
 			local h = Instance.new("Highlight")
 			h.Name = "NyxG14HL"
-			h.FillColor = ESP_RED
-			h.OutlineColor = ESP_RED
+			h.FillColor = ESP_COLOR
+			h.OutlineColor = ESP_COLOR
 			h.FillTransparency = 1
 			h.OutlineTransparency = 0
 			h.DepthMode = Enum.HighlightDepthMode.AlwaysOnTop
@@ -10796,8 +10794,8 @@ end)()
 		return obj
 	end
 
-	-- box pela silhueta do corpo: pula as partes escaladas pelo hitbox
-	-- expander (G14.entries) e usa os clones visuais *_Visual no lugar
+	-- box pela silhueta do corpo: pula os clones invisiveis do hitbox
+	-- expander (G14.clones); as partes originais ficam com o tamanho real
 	local function g14Bounds(char)
 		local minX, minY = math.huge, math.huge
 		local maxX, maxY = -math.huge, -math.huge
@@ -10806,7 +10804,7 @@ end)()
 		if not okC or type(parts) ~= "table" then return nil end
 		for i = 1, #parts do
 			local part = parts[i]
-			if part:IsA("BasePart") and G14.entries[part] == nil then
+			if part:IsA("BasePart") and G14.clones[part] ~= true then
 				local cf = part.CFrame
 				local half = part.Size * 0.5
 				for _, sx in ipairs({ -1, 1 }) do
@@ -10909,34 +10907,32 @@ end)()
 		G14.espCount = n
 	end
 
-	--──────────────────── HITBOX DA BOMBA (alcance real) ───────────────
-	-- O que replica do cliente pro servidor (dump): alem do HRP.CFrame no
-	-- CharacterReplicator.UpdateCFrame (que so carrega o HRP), o personagem
-	-- do proprio jogador e fisica normal client-owned (Humanoid default): o
-	-- cliente simula e o engine replica as CFrames das partes pro servidor.
-	-- Size/CanTouch/CanQuery nao replicam (por isso o expander comum e so
-	-- visual), mas CFrame de parte client-owned replica. O BombHandle (a
-	-- "hitbox da bomba" que o Show Hitbox Outlines desenha, filho de Tool
-	-- com "Handle" no nome) e uma dessas partes. Entao, com a bomba na mao
-	-- e um inimigo dentro do alcance: tira o weld local do handle
-	-- (RightGrip etc.), leva o BombHandle ate o HRP do alvo a REACH_SPEED e
-	-- segura la; o servidor ve o handle tocando o corpo dele e registra o
-	-- passe. Teu personagem fica onde esta. Sem alvo no alcance o handle
-	-- volta pra mao e o weld e religado. Se a bomba sai do nosso character
-	-- (passe ok) conta em G14.reachOk.
-	local REACH_SPEED = 70
-
-	local reachState = {
+	--──────────────── HITBOX DA BOMBA (alcance real) ─────────────────
+	-- O passe e validado no servidor e o cliente nao tem remote de passe.
+	-- O unico canal de posicao cliente->servidor e o CharacterReplicator.
+	-- UpdateCFrame (UnreliableRemoteEvent, 60Hz, so HRP.CFrame): o buffer
+	-- (writeFromClient) tem 19 bytes = f32 clock [0..3] + X/Y/Z fixos de
+	-- 24 bits (x128, [4..6]/[7..9]/[10..12]) + 3 f16 do eixo*angulo
+	-- ([13..14]/[15..16]/[17..18]). Com a bomba na mao e um inimigo dentro
+	-- de ReachRange, o payload dessa stream sai com o CFrame do HRP do
+	-- alvo: o servidor ve o contato e registra o passe. O teu personagem
+	-- NAO se move no teu cliente (o hook so troca o buffer do pacote que o
+	-- controller do jogo ja manda; se o controller nao estiver rodando
+	-- ("ReplicationTestEnabled" off), o pacote e enviado na mao a ~60Hz).
+	-- Sem alvo no alcance os pacotes voltam ao normal. Se a bomba sai do
+	-- nosso character com o spoof ativo conta em G14.reachOk.
+	local spoof = {
 		active = false,
-		handle = nil,
-		joints = nil,
-		orig = nil,
-		rot = nil,
-		arm = nil,
-		off = nil,
-		target = nil,
-		lastT = 0,
+		buf = nil,
+		seen = 0,
+		lastSend = 0,
+		selfSend = false,
+		remote = nil,
 	}
+	local myCharRef = nil
+	local hookInstalled = false
+	local hookTried = false
+	local hookOldName = nil
 
 	-- Tool da bomba equipada no personagem (Tool com BombHandle dentro)
 	local function bombToolOf(char)
@@ -10951,24 +10947,6 @@ end)()
 			end
 		end
 		return nil, nil
-	end
-
-	-- joints que seguram o handle no personagem (RightGrip etc.)
-	local function collectHandleJoints(char, handle)
-		local out = {}
-		local ok, list = pcall(function() return char:GetDescendants() end)
-		if not ok or type(list) ~= "table" then return out end
-		for i = 1, #list do
-			local d = list[i]
-			if d:IsA("JointInstance") or d:IsA("WeldConstraint") then
-				local okP, p0 = pcall(function() return d.Part0 end)
-				local okQ, p1 = pcall(function() return d.Part1 end)
-				if (okP and p0 == handle) or (okQ and p1 == handle) then
-					out[#out + 1] = { obj = d, parent = d.Parent }
-				end
-			end
-		end
-		return out
 	end
 
 	-- inimigos vivos da partida + dummies de treino dentro do alcance
@@ -11014,117 +10992,99 @@ end)()
 		return out
 	end
 
-	-- fim do estado: restoreWeld = true religa o handle na mao (a bomba
-	-- ainda e nossa); false = a bomba saiu (passe) ou morremos: so descarta
-	local function endReach(restoreWeld)
-		local st = reachState
-		local h = st.handle
-		if restoreWeld and h ~= nil and h.Parent ~= nil and st.joints ~= nil then
-			if st.arm ~= nil and st.arm.Parent ~= nil and st.off ~= nil then
-				pcall(function()
-					local p = st.arm.Position + st.off
-					h.CFrame = CFrame.new(p.X, p.Y, p.Z) * st.rot
-					h.AssemblyLinearVelocity = Vector3.new(0, 0, 0)
-					h.AssemblyAngularVelocity = Vector3.new(0, 0, 0)
-				end)
-			end
-			for i = 1, #st.joints do
-				local rec = st.joints[i]
-				if rec.obj ~= nil and rec.parent ~= nil and rec.parent.Parent ~= nil then
-					pcall(function() rec.obj.Parent = rec.parent end)
-				elseif rec.obj ~= nil then
-					pcall(function() rec.obj:Destroy() end)
-				end
-			end
-		elseif st.joints ~= nil then
-			for i = 1, #st.joints do
-				local rec = st.joints[i]
-				if rec.obj ~= nil and rec.obj.Parent == nil then
-					pcall(function() rec.obj:Destroy() end)
-				end
-			end
-		end
-		if h ~= nil and st.orig ~= nil then
-			pcall(function()
-				h.CanCollide = st.orig.CanCollide
-				h.Massless = st.orig.Massless
-			end)
-		end
-		st.active = false
-		st.handle = nil
-		st.joints = nil
-		st.orig = nil
-		st.rot = nil
-		st.arm = nil
-		st.off = nil
-		st.target = nil
-		st.lastT = 0
-	end
-
-	-- solta o handle do braco (guarda os joints originais) e comeca a levar
-	local function beginReach(char, h, now)
-		local st = reachState
-		local joints = collectHandleJoints(char, h)
-		if #joints == 0 then return false end
-		local arm = nil
-		for i = 1, #joints do
-			local okP, p0 = pcall(function() return joints[i].obj.Part0 end)
-			if okP and p0 ~= nil and p0 ~= h then arm = p0 break end
-		end
-		if arm == nil then return false end
-		local okO, off = pcall(function() return h.Position - arm.Position end)
-		if not okO or off == nil then return false end
-		local okR, rot = pcall(function() return h.CFrame - h.CFrame.Position end)
-		if not okR or rot == nil then rot = CFrame.new(0, 0, 0) end
-		st.orig = { CanCollide = h.CanCollide, Massless = h.Massless }
-		for i = 1, #joints do
-			pcall(function() joints[i].obj.Parent = nil end)
-		end
-		st.active = true
-		st.handle = h
-		st.joints = joints
-		st.rot = rot
-		st.arm = arm
-		st.off = off
-		st.target = nil
-		st.lastT = now
-		pcall(function()
-			h.Anchored = false
-			h.CanCollide = false
-			h.Massless = true
-			h.AssemblyLinearVelocity = Vector3.new(0, 0, 0)
-			h.AssemblyAngularVelocity = Vector3.new(0, 0, 0)
+	local function findUpdateRemote()
+		local ok, r = pcall(function()
+			local rem = ReplicatedStorage:FindFirstChild("Remotes")
+			if rem == nil then return nil end
+			local cr = rem:FindFirstChild("CharacterReplicator")
+			if cr == nil then return nil end
+			return cr:FindFirstChild("UpdateCFrame")
 		end)
-		return true
+		if ok then return r end
+		return nil
 	end
 
-	-- anda o handle ate dest a REACH_SPEED (studs/s); true = chegou
-	local function moveHandle(h, rot, dest, dt)
-		local okP, cur = pcall(function() return h.Position end)
-		if not okP or cur == nil then return false end
-		local dx, dy, dz = dest.X - cur.X, dest.Y - cur.Y, dest.Z - cur.Z
-		local dist = math.sqrt(dx * dx + dy * dy + dz * dz)
-		local step = REACH_SPEED * dt
-		if step < 0.001 then step = 0.001 end
-		local nx, ny, nz
-		if dist <= step or dist < 0.001 then
-			nx, ny, nz = dest.X, dest.Y, dest.Z
+	-- f16 igual ao writef16 do BufferUtils do jogo
+	local function writeF16(b, off, x)
+		if x > 65504 then
+			buffer.writeu16(b, off, 31744)
+			return
+		elseif x < -65504 then
+			buffer.writeu16(b, off, 64512)
+			return
+		elseif x ~= x then
+			buffer.writeu16(b, off, 64513)
+			return
+		elseif x == 0 then
+			buffer.writeu16(b, off, 0)
+			return
+		end
+		local a = math.abs(x)
+		local lg = math.log(a, 2)
+		local sc = 2 ^ (math.floor(lg) - 10)
+		local v = a / sc
+		local v8 = math.floor(v) * sc
+		local m, e2 = math.frexp(v8)
+		local ex = e2 + 14
+		local frac
+		if ex <= 0 then
+			frac = m * 1024 / 2 ^ math.abs(ex)
 		else
-			local f = step / dist
-			nx, ny, nz = cur.X + dx * f, cur.Y + dy * f, cur.Z + dz * f
+			frac = m * 2048
 		end
+		local bits = (math.floor(frac + 0.5) % 1024) + math.max(ex, 0) * 1024 + (x < 0 and 32768 or 0)
+		buffer.writeu16(b, off, bits)
+	end
+
+	-- coordenada fixa de 24 bits: floor(v*128) mod 2^24 (little endian)
+	local function writeFixed(b, off, v)
+		local q = math.floor(v * 128 + 16777216) % 16777216
+		buffer.writeu8(b, off, q % 256)
+		buffer.writeu16(b, off + 1, math.floor(q / 256) % 65536)
+	end
+
+	-- CFrame no formato do writeCFrame do jogo (15 bytes)
+	local function encodeCFrame(b, off, cf)
+		local pos = cf.Position
+		writeFixed(b, off, pos.X)
+		writeFixed(b, off + 3, pos.Y)
+		writeFixed(b, off + 6, pos.Z)
+		local axis, angle = cf:ToAxisAngle()
+		writeF16(b, off + 9, axis.X * angle)
+		writeF16(b, off + 11, axis.Y * angle)
+		writeF16(b, off + 13, axis.Z * angle)
+	end
+
+	-- hook no FireServer do UpdateCFrame: com o spoof ativo, troca o
+	-- payload pelo buffer com o CFrame do alvo e mantem o timestamp do
+	-- pacote original. Dentro do hook nao pode chamar metodo em Instance.
+	local function installHook()
+		if hookInstalled or not (hookmetamethod and getnamecallmethod) then return end
 		pcall(function()
-			h.CFrame = CFrame.new(nx, ny, nz) * rot
-			h.AssemblyLinearVelocity = Vector3.new(0, 0, 0)
-			h.AssemblyAngularVelocity = Vector3.new(0, 0, 0)
+			local old
+			old = hookmetamethod(game, "__namecall", function(self, ...)
+				if getnamecallmethod() == "FireServer" and self == spoof.remote then
+					local ch, payload = ...
+					if ch ~= nil and ch == myCharRef and not spoof.selfSend then
+						spoof.seen = os.clock()
+						if spoof.active and spoof.buf ~= nil and type(payload) == "buffer" and buffer.len(payload) >= 4 then
+							buffer.copy(spoof.buf, 0, payload, 0, 4)
+							return old(self, ch, spoof.buf)
+						end
+					end
+				end
+				return old(self, ...)
+			end)
+			hookOldName = old
+			hookInstalled = true
 		end)
-		return dist <= step
 	end
 
 	local function reachStep()
 		local c = cfg()
 		local now = os.clock()
 		local char = LocalPlayer.Character
+		myCharRef = char
 		local hrp, hum = nil, nil
 		if char ~= nil then
 			hrp = char:FindFirstChild("HumanoidRootPart")
@@ -11133,54 +11093,58 @@ end)()
 		local alive = hum ~= nil and hum.Health > 0 and hrp ~= nil
 		local bomb, h = nil, nil
 		if alive then bomb, h = bombToolOf(char) end
+		if spoof.remote == nil then spoof.remote = findUpdateRemote() end
 
-		local st = reachState
 		local reach = tonumber(c.ReachRange) or 10
 		if reach < 3 then reach = 3 elseif reach > 40 then reach = 40 end
 		local want = c.Enabled == true and c.Reach ~= false
 
-		if st.active then
-			if h == nil or h.Parent == nil or st.handle ~= h then
+		local wasActive = spoof.active
+		local noBomb = (bomb == nil or h == nil)
+		if not want or not alive or noBomb or hrp == nil then
+			if wasActive and noBomb and alive then
 				-- a bomba saiu do nosso character: o passe registrou
-				if bomb == nil and alive then
-					G14.reachOk = (G14.reachOk or 0) + 1
-				end
-				endReach(false)
-				return
+				G14.reachOk = (G14.reachOk or 0) + 1
 			end
-			if not want or not alive then
-				endReach(true)
-				return
-			end
-			local dt = now - (st.lastT or now)
-			if dt < 0.001 then dt = 0.001 elseif dt > 0.1 then dt = 0.1 end
-			st.lastT = now
-			local tg = nil
-			if hrp ~= nil then
-				local list = reachTargets(hrp.Position, reach)
-				if #list > 0 then tg = list[1] end
-			end
-			if tg ~= nil then
-				st.target = tg.ch
-				moveHandle(h, st.rot, tg.hrp.Position, dt)
-			else
-				st.target = nil
-				local handPos = nil
-				if st.arm ~= nil and st.arm.Parent ~= nil and st.off ~= nil then
-					handPos = st.arm.Position + st.off
-				end
-				if handPos ~= nil and moveHandle(h, st.rot, handPos, dt) then
-					endReach(true)
-				end
-			end
+			spoof.active = false
+			spoof.target = nil
 			return
 		end
-
-		if not want or not alive or bomb == nil or h == nil then return end
 		local list = reachTargets(hrp.Position, reach)
-		if #list == 0 then return end
-		if beginReach(char, h, now) then
-			st.target = list[1].ch
+		if #list == 0 then
+			spoof.active = false
+			spoof.target = nil
+			return
+		end
+		local tg = list[1]
+		spoof.active = true
+		spoof.target = tg.ch
+		if spoof.remote == nil then spoof.remote = findUpdateRemote() end
+		if not hookInstalled and not hookTried then
+			hookTried = true
+			installHook()
+		end
+		local okCf, cf = pcall(function() return tg.hrp.CFrame end)
+		if not okCf or cf == nil then return end
+		local b = spoof.buf
+		if b == nil then
+			local okB, nb = pcall(function() return buffer.create(19) end)
+			if not okB or nb == nil then return end
+			b = nb
+			spoof.buf = b
+		end
+		local okE = pcall(function()
+			buffer.writef32(b, 0, now)
+			encodeCFrame(b, 4, cf)
+		end)
+		if not okE then return end
+		if spoof.remote == nil then return end
+		-- controller do jogo inativo: manda o pacote por conta propria (~60Hz)
+		if now - (spoof.seen or 0) > 0.25 and now - (spoof.lastSend or 0) >= 0.016 then
+			spoof.lastSend = now
+			spoof.selfSend = true
+			pcall(function() spoof.remote:FireServer(char, b) end)
+			spoof.selfSend = false
 		end
 	end
 
@@ -11188,7 +11152,7 @@ end)()
 		if G14.dead then return end
 		pcall(espFrame)
 		pcall(reachStep)
-		G14.reachActive = reachState.active
+		G14.reachActive = spoof.active
 		local now = os.clock()
 		if now - G14.lastScan < 0.2 then return end
 		G14.lastScan = now
@@ -11218,8 +11182,13 @@ end)()
 			pcall(destroyEspObj, plr)
 		end
 		G14.espCount = 0
-		if reachState.active then pcall(endReach, true) end
+		spoof.active = false
+		spoof.target = nil
 		G14.reachActive = false
+		if hookInstalled and hookOldName ~= nil then
+			pcall(hookmetamethod, game, "__namecall", hookOldName)
+			hookInstalled = false
+		end
 		for i = 1, #G14.conns do
 			pcall(function() G14.conns[i]:Disconnect() end)
 		end
@@ -14401,9 +14370,9 @@ end)()
 		Config.G14Hit.ReachRange = math.floor(v + 0.5)
 	end)
 
-	hint("Expande no teu cliente as mesmas partes que o jogo reconhece como hitbox: membros R6 (Humanoid:GetLimb) e o Handle da bomba. A original fica invisivel e um clone visual do tamanho normal segura a aparencia. A expansao em si e local: nao replica pro servidor (o passe da bomba e validado la), sem hook e sem remote.", 64)
+	hint("Expande no teu cliente as mesmas partes que o jogo reconhece como hitbox: membros R6 (Humanoid:GetLimb) e o Handle da bomba. O hitbox e um clone invisivel maior, sem colisao, soldado na parte original: a original (aparencia, colisao, toque) nao e tocada, entao nao vira parede invisivel. A expansao e local: nao replica pro servidor (o passe da bomba e validado la).", 76)
 
-	hint("Hitbox da bomba: com a bomba na mao e um inimigo (ou dummy) dentro do alcance, o script solta o weld local do BombHandle (RightGrip) e leva o handle ate ele; o BombHandle e parte client-owned, entao o CFrame dele replica pro servidor e o contato registra o passe. Teu personagem nao sai do lugar (sem teleporte). Sem alvo no alcance o handle volta pra mao e o weld e religado.", 76)
+	hint("Hitbox da bomba: o passe e validado no servidor e o cliente nao tem remote de passe; o que o cliente manda de posicao e o CharacterReplicator.UpdateCFrame (60Hz, HRP.CFrame). Com a bomba na mao e um inimigo (ou dummy) dentro do alcance, o payload desse pacote sai com o CFrame do alvo e o servidor registra o contato. Teu personagem nao se move no teu cliente. Sem alvo no alcance os pacotes voltam ao normal.", 84)
 
 	section(PageTB, "ESP (so na partida / inimigos)")
 
