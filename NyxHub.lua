@@ -179,6 +179,12 @@ NYX_IS_G12 = (function()
 	return gid == 9051406594 or gid == 7169816995 or gid == 9687615739
 end)()
 
+-- Jogo 13: FootballShot (futebol 1v1, placeId 79977242861563): auto
+-- chute com curva (RequestShot), auto defesa do goleiro (RequestDive) e
+-- ESP da trajetoria prevista da bola (ShotMath.Position). Global pelo
+-- mesmo motivo do G10/G11/G12 (teto de 200 locals).
+NYX_IS_G13 = game.PlaceId == 79977242861563
+
 while not Camera do
 	task.wait(0.1)
 	Camera = Workspace.CurrentCamera
@@ -355,6 +361,26 @@ local Config = {
 	G12Hit = {
 		Enabled = false,
 		Range   = 80,
+	},
+	-- Jogo 13 (FootballShot, futebol 1v1): auto chute com curva
+	-- (RequestShot + ShotMath.Analyze), auto defesa do goleiro
+	-- (RequestDive + KeeperMath) e ESP da trajetoria da bola.
+	G13Shot = {
+		Enabled = false,
+		Curve   = true,
+		Aim     = "Far",
+		Height  = "Low",
+		Power   = 100,
+		Wait    = true,
+		WaitMax = 4,
+	},
+	G13Defense = {
+		Enabled = false,
+		Lead    = 0.05,
+	},
+	G13Traj = {
+		Enabled = true,
+		Mark    = true,
 	},
 	-- nil = detecta sozinho pelo cutout/insets.
 	-- Se em outro aparelho continuar torto, fixe o valor.
@@ -9377,7 +9403,900 @@ end)()
 	end)
 end)()
 
+--══════════════════════════════════════════════════════════════════════
+-- JOGO 13 (placeId 79977242861563): FootballShot — futebol 1v1 (penalti)
+--   Chute: RequestShot({MatchId, AttemptId, samples={...}, target=V3}).
+--     samples = swipe {time, position=Vector2} normalizado pela menor
+--     dimensao da tela; o server roda ShotMath.Analyze(samples) (power,
+--     curveInput, techniqueError, releaseDirection) e ShotMath.BuildShot
+--     (trajetoria, duracao, curva = curveInput * StyleCurve). target = ponto
+--     no plano do gol (Z = Geometry.GoalZ). O auto chute monta um swipe
+--     sintetico (60Hz, arco lateral) que passa no Analyze com forca cheia
+--     e curveInput = +-1, mira no canto mais longe do goleiro e curva pro
+--     lado contrario (a bola sai pro lado do goleiro e volta pro canto).
+--     O AimOffset do server (StyleMath.AimOffset) e medido pelo
+--     ShotState.Shot.target e compensado no chute seguinte.
+--   Defesa: RequestDive({MatchId, AttemptId, Drag=Vector2, ReleasedAt=now}).
+--     Drag = puxao normalizado (mag 0.6 = forca total); +X na tela do
+--     goleiro = -X do mundo (goleiro olha pro atacante em +Z). O server
+--     converte com KeeperPullMath.Gesture -> KeeperMath.Gesture (Direction
+--     normalizada por Chebyshev, Reach/Height escalados pelo Power).
+--     O auto defesa le o Shot do ShotState, calcula o ponto onde a bola
+--     cruza o plano do goleiro (Z = KeeperCenter.Z + 1.25*scale), escolhe
+--     o Power/Direction que poe o alvo da dive exatamente nesse ponto e
+--     manda o Drag no instante certo (cross - Travel) pra pose chegar
+--     junto com a bola.
+--   ESP: desenha ShotMath.Position(shot, s) (s=0..1) e os marcadores do
+--     alvo (plano do gol) e do cruzamento no plano do goleiro.
+--   Sem aim/ESP generico do hub (onFrame retorna cedo pro G13).
+--══════════════════════════════════════════════════════════════════════
+;(function()
+	if not NYX_IS_G13 then return end
+
+	local G13 = {
+		dead = false,
+		conns = {},
+		state = nil,
+		stateAt = 0,
+		-- auto chute
+		shotAttempt = nil,
+		shotTryAttempt = nil,
+		shotTries = 0,
+		shotSentAt = -10,
+		shotSentTarget = nil,
+		shotCal = nil,
+		aimErr = Vector3.new(0, 0, 0),
+		alt = false,
+		readyAttempt = nil,
+		readyAt = 0,
+		-- auto defesa
+		diveKey = nil,
+		diveAttempt = nil,
+		saveCounted = nil,
+		diveSentAt = -10,
+		divePlan = nil,
+		-- status
+		note = "",
+		nShots = 0,
+		nDives = 0,
+		nSaves = 0,
+		-- esp
+		traj = nil,
+	}
+	_G.__NyxG13 = G13
+
+	-- ── constantes (Tuning/MatchTuning do jogo com fallback) ──
+	local TUNE = {
+		BallRadius = 1,
+		GoalWidth = 31.9,
+		GoalHeight = 10.633333333333333,
+		GoalDistance = 54.09836065573771,
+		MaxBallSpeed = 97.5,
+		MinBallSpeed = 41.25,
+		SlowStrokeSpeed = 0.35,
+		FastStrokeSpeed = 2.4,
+		MaxCurve = 9.5,
+		CurveInputForMax = 0.14,
+		CurveDeadzone = 0.006,
+		MinStrokeLength = 0.08,
+		MinStrokeChord = 0.055,
+		MinStrokeDuration = 0.04,
+		MaxStrokeDuration = 3.2,
+		MaxSamples = 256,
+	}
+	local MT = {
+		DiveThreshold = 0.02,
+		DiveReach = 17.5,
+		DiveHeight = 9,
+		DiveFullDragLength = 0.225,
+		DiveSpeedMin = 0.3,
+		DiveSpeedMax = 2,
+		DiveMinReachScale = 0.15,
+		DiveMaxDrag = 8,
+		LowDiveUpwardTolerance = 0.15,
+		DiveNearBodyFraction = 0.4,
+		DiveFarBodyFraction = 1.05,
+		DiveStrokePaceLow = 0.8,
+		DiveStrokePaceHigh = 1.15,
+		DiveTravelMin = 0.1568627450980392,
+		DiveTravelMax = 1.1764705882352942,
+		DiveFallTime = 0.32,
+		DiveRecovery = 0.6,
+		DiveGroundPause = 0.18,
+		DiveRepeatDelay = 0.15,
+		GloveContactHold = 0.14,
+		KeeperCloseContactHold = 0.22,
+		GloveContactStart = 0.35,
+		KeeperLeadReachTime = 0.08,
+		KeeperLowHeight = 1.6,
+		KeeperLowDiveHeight = 1.2,
+		DiveNearLowDrop = 0.65,
+		KeeperCloseLowDrop = 1.05,
+		HumanDiveSideAllowance = 2,
+		HumanDiveTopAllowance = 1,
+		HumanDiveRangeMultiplier = 1.15,
+		KeeperCenterHeight = 3,
+	}
+
+	local function grab(dst, src, keys)
+		if type(src) ~= "table" then return end
+		for i = 1, #keys do
+			local k = keys[i]
+			local v = src[k]
+			if type(v) == "number" then dst[k] = v end
+		end
+	end
+
+	-- ── remotes ──
+	local RS = game:GetService("ReplicatedStorage")
+	local folder = RS:WaitForChild("FootballShot", 20)
+	if not folder then return end
+	local remShot = folder:WaitForChild("RequestShot", 15)
+	local remDive = folder:WaitForChild("RequestDive", 15)
+	local remState = folder:WaitForChild("ShotState", 15)
+	local remGet = folder:WaitForChild("GetState", 15)
+	if not (remShot and remDive and remState and remGet) then return end
+
+	-- ── modulos do jogo (so pra puxar as constantes atuais) ──
+	do
+		local okT, tt = pcall(function()
+			local m = folder:FindFirstChild("Tuning")
+			if m then return require(m) end
+		end)
+		if okT then
+			grab(TUNE, tt, {
+				"BallRadius", "GoalWidth", "GoalHeight", "GoalDistance",
+				"MaxBallSpeed", "MinBallSpeed", "SlowStrokeSpeed", "FastStrokeSpeed",
+				"MaxCurve", "CurveInputForMax", "CurveDeadzone", "MinStrokeLength",
+				"MinStrokeChord", "MinStrokeDuration", "MaxStrokeDuration", "MaxSamples",
+			})
+		end
+		local okM, mt = pcall(function()
+			local m = folder:FindFirstChild("MatchTuning")
+			if m then return require(m) end
+		end)
+		if okM then
+			grab(MT, mt, {
+				"DiveThreshold", "DiveReach", "DiveHeight", "DiveFullDragLength",
+				"DiveSpeedMin", "DiveSpeedMax", "DiveMinReachScale", "DiveMaxDrag",
+				"LowDiveUpwardTolerance", "DiveNearBodyFraction", "DiveFarBodyFraction",
+				"DiveStrokePaceLow", "DiveStrokePaceHigh", "DiveTravelMin", "DiveTravelMax",
+				"DiveFallTime", "DiveRecovery", "DiveGroundPause", "DiveRepeatDelay",
+				"GloveContactHold", "KeeperCloseContactHold", "GloveContactStart",
+				"KeeperLeadReachTime", "KeeperLowHeight", "KeeperLowDiveHeight",
+				"DiveNearLowDrop", "KeeperCloseLowDrop", "HumanDiveSideAllowance",
+				"HumanDiveTopAllowance", "HumanDiveRangeMultiplier", "KeeperCenterHeight",
+			})
+		end
+	end
+
+	--───────────────────────── SHOTMATH (fallback) ─────────────────────
+	-- replica exata do ShotMath.Analyze do jogo (usado pra validar os
+	-- samples sinteticos antes de mandar e achar o comprimento do arco).
+	local function ownAnalyze(samples)
+		if type(samples) ~= "table" or #samples < 2 or #samples > TUNE.MaxSamples then return nil end
+		local last = -1
+		for i = 1, #samples do
+			local sp = samples[i]
+			if type(sp) ~= "table" then return nil end
+			local p = sp.position
+			if typeof(p) ~= "Vector2" then return nil end
+			if math.abs(p.X) > 10 or math.abs(p.Y) > 10 then return nil end
+			local t = sp.time
+			if type(t) ~= "number" or t < 0 or t < last or t > TUNE.MaxStrokeDuration then return nil end
+			last = t
+		end
+		if samples[1].time ~= 0 then return nil end
+		local dur = samples[#samples].time
+		if dur < TUNE.MinStrokeDuration or dur > TUNE.MaxStrokeDuration then return nil end
+		local pts = { samples[1].position }
+		local active, total = 0, 0
+		for i = 2, #samples do
+			local d = samples[i].position - samples[i - 1].position
+			if d.Magnitude > 0.00001 then
+				local dt = samples[i].time - samples[i - 1].time
+				if dt <= 0 then return nil end
+				active = active + dt
+				total = total + d.Magnitude
+				pts[#pts + 1] = samples[i].position
+			end
+		end
+		local sm = {}
+		local curv, curvW, rev = 0, 0, 0
+		for i = 1, #pts do
+			local p = pts[i]
+			sm[i] = p
+			if i > 1 and i < #pts then
+				local a = p - pts[i - 1]
+				local b = pts[i + 1] - p
+				local c = pts[i + 1] - pts[i - 1]
+				if c.Magnitude > 0.00001 then
+					local perp = Vector2.new(-c.Y, c.X).Unit
+					local w = math.min(a.Magnitude, b.Magnitude)
+					curv = curv + a:Dot(perp) ^ 2 * w
+					curvW = curvW + w
+				end
+				if a.Magnitude > 0.00001 and b.Magnitude > 0.00001 and a.Unit:Dot(b.Unit) < -0.35 then
+					rev = rev + math.min(a.Magnitude, b.Magnitude)
+				end
+				sm[i] = (pts[i - 1] + p * 2 + pts[i + 1]) / 4
+			end
+		end
+		local p0 = sm[1]
+		local chord = sm[#sm] - p0
+		if chord.Magnitude < TUNE.MinStrokeChord then return nil end
+		local perp = Vector2.new(-chord.Y, chord.X).Unit
+		if perp.X < 0 then perp = -perp end
+		local len, lat = 0, 0
+		for i = 2, #sm do
+			local a, b = sm[i - 1], sm[i]
+			local d = (b - a).Magnitude
+			len = len + d
+			lat = lat + ((a + b) * 0.5 - p0):Dot(perp) * d
+		end
+		if len < TUNE.MinStrokeLength then return nil end
+		local v44 = lat / len
+		local sgn = 0
+		if v44 > 0 then sgn = 1 elseif v44 < 0 then sgn = -1 end
+		local curveInput = sgn * math.clamp((math.abs(v44) - TUNE.CurveDeadzone) / TUNE.CurveInputForMax, 0, 1)
+		local spd = (len / math.max(active, TUNE.MinStrokeDuration) - TUNE.SlowStrokeSpeed) / (TUNE.FastStrokeSpeed - TUNE.SlowStrokeSpeed)
+		local power = math.clamp(spd, 0, 1)
+		local rel = Vector2.new(0, 0)
+		local left = 0.05
+		for i = #sm, 2, -1 do
+			local d = sm[i] - sm[i - 1]
+			if d.Magnitude > 0.00001 then
+				local take = math.min(left, d.Magnitude)
+				rel = rel + d.Unit * take
+				left = left - take
+				if left <= 0.00001 then break end
+			end
+		end
+		local v57 = curv / math.max(curvW, 0.00001)
+		local t58 = (math.sqrt(v57) - 0.003) / 0.012
+		local t59 = (rev / math.max(total, 0.00001) - 0.05) / 0.25
+		local tech = math.clamp(math.max(t58, t59), 0, 1)
+		return {
+			speed = TUNE.MinBallSpeed + (TUNE.MaxBallSpeed - TUNE.MinBallSpeed) * power,
+			curve = curveInput * TUNE.MaxCurve,
+			curveInput = curveInput,
+			power = power,
+			displacement = chord,
+			releaseDirection = rel.Magnitude > 0.00001 and rel.Unit or chord.Unit,
+			techniqueError = tech,
+			activeDuration = active,
+			len = len,
+		}
+	end
+
+	-- swipe sintetico: corda reta pra cima (0,-C) + arco lateral A*4u(1-u)
+	-- 60Hz; A=0.281 -> curveInput ~1.0; T vem do comprimento/speed da forca.
+	local function makeSamples(power, curveK, sign)
+		power = math.clamp(tonumber(power) or 1, 0.05, 1)
+		curveK = math.clamp(tonumber(curveK) or 0, 0, 1)
+		if type(sign) ~= "number" or sign == 0 then sign = 1 end
+		if sign < 0 then sign = -1 end
+		local C = 0.30
+		local A = 0.281 * curveK
+		local function build(T, n)
+			local out = {}
+			for i = 0, n - 1 do
+				local u = i / (n - 1)
+				local x = A * 4 * u * (1 - u)
+				if sign < 0 then x = -x end
+				out[#out + 1] = { time = T * u, position = Vector2.new(x, -C * u) }
+			end
+			return out
+		end
+		local probe = ownAnalyze(build(0.20, 13))
+		local len = (probe and probe.len) or 0.635
+		local speed = TUNE.SlowStrokeSpeed + (TUNE.FastStrokeSpeed - TUNE.SlowStrokeSpeed) * power
+		local T = len / math.max(speed, 0.05)
+		T = math.clamp(T, TUNE.MinStrokeDuration + 0.01, TUNE.MaxStrokeDuration - 0.01)
+		local n = math.clamp(math.floor(T * 60 + 0.5) + 1, 2, 48)
+		local s = build(T, n)
+		local an = ownAnalyze(s)
+		if not an then return nil end
+		return s, an
+	end
+
+	-- ShotMath.Position (v1 lerp+bow, v2/v3 balistico + knuckle, v4 banana)
+	local function knuckleMotion(shot, s)
+		local k = shot.knuckle
+		if type(k) ~= "table" or s <= k.StartFraction or s >= 1 then return Vector3.new(0, 0, 0) end
+		local u = (s - k.StartFraction) / (1 - k.StartFraction)
+		local pi = math.pi
+		local t171 = math.sin(pi * u) ^ 2
+		local t173 = pi * math.sin(2 * pi * u)
+		local t174 = 2 * pi * k.Cycles
+		local t175 = t174 * u + k.Phase
+		local t176 = math.sin(t175)
+		local t178 = math.sin(t175 + 1.7)
+		local axis = shot.curveAxis or Vector3.new(1, 0, 0)
+		return axis * (t171 * t176 * k.SideAmplitude) + Vector3.new(0, 1, 0) * (t171 * t178 * k.UpAmplitude)
+	end
+
+	local function ownShotPos(shot, s)
+		local ver = shot.trajectoryVersion
+		if ver == 2 or ver == 3 then
+			local t = s * shot.duration
+			return shot.origin + shot.launchVelocity * t + shot.acceleration * (0.5 * t * t) + knuckleMotion(shot, s)
+		elseif ver == 4 then
+			local t = s * shot.duration
+			local axis = shot.curveAxis or Vector3.new(1, 0, 0)
+			return shot.origin + shot.launchVelocity * t + shot.acceleration * (0.5 * t * t) - axis * (2.116534735957599 * shot.curve * s ^ 4)
+		end
+		local axis = shot.curveAxis or Vector3.new(1, 0, 0)
+		local bow = axis * shot.curve + Vector3.new(0, 1, 0) * shot.arc
+		return shot.origin:Lerp(shot.target, s) + bow * (4 * s * (1 - s))
+	end
+
+	--───────────────────────── KEEPERMATH (fallback) ───────────────────
+	local function keeperBounds(geo)
+		local gc = geo.GoalCenter
+		local gcX = 400
+		if typeof(gc) == "Vector3" then gcX = gc.X end
+		local gw = tonumber(geo.GoalWidth) or TUNE.GoalWidth
+		local gh = tonumber(geo.GoalHeight) or TUNE.GoalHeight
+		local fy = tonumber(geo.FloorY) or 0.35
+		local gl = tonumber(geo.GoalLeft) or (gcX - gw * 0.5)
+		local gr = tonumber(geo.GoalRight) or (gcX + gw * 0.5)
+		local gt = tonumber(geo.GoalTop) or (fy + gh)
+		local sa = tonumber(geo.KeeperDiveSideAllowance) or MT.HumanDiveSideAllowance
+		local ta = tonumber(geo.KeeperDiveTopAllowance) or MT.HumanDiveTopAllowance
+		return gl - sa, gr + sa, gt + ta
+	end
+
+	local function keeperCenter(geo, st)
+		if type(geo) == "table" and typeof(geo.KeeperCenter) == "Vector3" then return geo.KeeperCenter end
+		if type(st) == "table" and typeof(st.KeeperCenter) == "Vector3" then return st.KeeperCenter end
+		local gc = type(geo) == "table" and geo.GoalCenter or nil
+		local fy = tonumber(geo and geo.FloorY) or 0.35
+		local scale = tonumber(geo and geo.KeeperSizeScale) or 1
+		local x = 400
+		local z = (tonumber(geo and geo.GoalZ) or 10) + 5
+		if typeof(gc) == "Vector3" then x = gc.X end
+		return Vector3.new(x, fy + MT.KeeperCenterHeight * scale, z)
+	end
+
+	local function keeperFloorHeight(geo, dive, motion)
+		local scale = tonumber(geo.KeeperSizeScale) or 1
+		local fy = tonumber(geo.FloorY) or 0.35
+		local kc = keeperCenter(geo, nil)
+		local base = fy + (dive.LowDive and MT.KeeperLowDiveHeight or MT.KeeperLowHeight) * scale
+		local close = tonumber(dive.CloseSave) or 0
+		local drop = MT.DiveNearLowDrop + (MT.KeeperCloseLowDrop - MT.DiveNearLowDrop) * close
+		if not dive.LowDive then
+			return kc.Y + (base - kc.Y) * motion.Extension
+		end
+		local v88 = kc.Y - drop * scale
+		local v89 = math.max(base, v88)
+		return v89 + (base - v89) * motion.Extension
+	end
+
+	local function keeperSelectMotion(geo, dive)
+		local origin = dive.Origin or keeperCenter(geo, nil)
+		local bL, bR, bTop = keeperBounds(geo)
+		local v41 = origin.X - dive.Direction.X * (dive.Reach or MT.DiveReach)
+		local lateral = math.abs(math.clamp(v41, bL, bR) - origin.X)
+		local bodyH = tonumber(geo.KeeperBodyHeight) or 5.8
+		local frac = lateral / math.max(bodyH, 0.1)
+		local ext = math.clamp((frac - MT.DiveNearBodyFraction) / (MT.DiveFarBodyFraction - MT.DiveNearBodyFraction), 0, 1)
+		ext = ext * ext * (3 - 2 * ext)
+		local up = math.max(0, math.min(dive.Direction.Y * (dive.Height or MT.DiveHeight), bTop - origin.Y))
+		return { Extension = ext, Upward = up, Lateral = lateral, frac = frac }
+	end
+
+	local function keeperTarget(geo, dive, motion)
+		local origin = dive.Origin or keeperCenter(geo, nil)
+		local p = origin + Vector3.new(-dive.Direction.X * (dive.Reach or MT.DiveReach), dive.Direction.Y * (dive.Height or MT.DiveHeight), 0)
+		local bL, bR, bTop = keeperBounds(geo)
+		local fh = keeperFloorHeight(geo, dive, motion)
+		local x = math.clamp(p.X, bL, bR)
+		local y = fh
+		if not dive.LowDive then y = math.clamp(p.Y, fh, bTop) end
+		return Vector3.new(x, y, origin.Z)
+	end
+
+	local function keeperConfigure(geo, dive)
+		local motion = keeperSelectMotion(geo, dive)
+		dive.Motion = motion
+		dive.CloseSave = 0
+		local tgt = keeperTarget(geo, dive, motion)
+		local origin = dive.Origin or keeperCenter(geo, nil)
+		local dist = (tgt - origin).Magnitude
+		local ms = dive.MoveSpeed or 15.3
+		dive.Travel = math.clamp(dist / math.max(ms, 1), MT.DiveTravelMin, MT.DiveTravelMax)
+		dive.LandingTime = dive.Travel + (dive.LowDive and 0 or MT.DiveFallTime)
+		dive.EnvelopeTarget = tgt
+		dive.Target = tgt
+		return dive
+	end
+
+	-- posicao X do goleiro em t (replica KeeperSidestep.Find + Pose)
+	local function keeperXAt(st, t)
+		local geo = st.Geometry
+		local base = keeperCenter(geo, st).X
+		local hist = st.StepHistory
+		local dive = st.Dive
+		local epoch = 0
+		if type(dive) == "table" and tonumber(dive.StartTime) then epoch = dive.StartTime end
+		if type(hist) == "table" then
+			for i = #hist, 1, -1 do
+				local e = hist[i]
+				if type(e) == "table" and type(e.Time) == "number" and e.Time <= t then
+					if e.Epoch == epoch or (type(dive) == "table" and t < epoch) then
+						local x = tonumber(e.X) or base
+						local sp = tonumber(e.Speed) or 0
+						local ex = tonumber(e.EndX) or x
+						local dt = math.max(0, t - e.Time)
+						local sgn = 0
+						if sp > 0 then sgn = 1 elseif sp < 0 then sgn = -1 end
+						return x + sgn * math.min(math.abs(sp) * dt, math.abs(ex - x))
+					end
+					return base
+				end
+			end
+		end
+		if type(dive) == "table" and type(dive.StartTime) == "number" and t >= dive.StartTime and typeof(dive.Origin) == "Vector3" then
+			return dive.Origin.X
+		end
+		return base
+	end
+
+	--───────────────────────── ESTADO ──────────────────────────────────
+	local function calibrate(st)
+		if G13.shotSentTarget == nil then return end
+		if st.AttemptId ~= G13.shotAttempt then return end
+		if G13.shotCal == st.AttemptId then return end
+		local shot = st.Shot
+		if type(shot) ~= "table" or typeof(shot.target) ~= "Vector3" then return end
+		G13.shotCal = st.AttemptId
+		local d = shot.target - G13.shotSentTarget
+		if math.abs(d.X) <= 6 and math.abs(d.Y) <= 6 and math.abs(d.Z) <= 0.5 then
+			if d.Magnitude > 0.03 then
+				G13.aimErr = Vector3.new(d.X, d.Y, 0)
+			end
+		end
+	end
+
+	local function accept(st)
+		if G13.dead or type(st) ~= "table" then return end
+		local cur = G13.state
+		if cur and type(st.Version) == "number" and type(cur.Version) == "number" and st.Version < cur.Version then
+			return
+		end
+		G13.state = st
+		G13.stateAt = os.clock()
+		if G13.diveAttempt ~= nil and st.AttemptId == G13.diveAttempt and st.SaveKind ~= nil and G13.saveCounted ~= G13.diveAttempt then
+			G13.saveCounted = G13.diveAttempt
+			G13.nSaves = G13.nSaves + 1
+		end
+		calibrate(st)
+	end
+
+	local okC, c1 = pcall(function()
+		return remState.OnClientEvent:Connect(function(st) accept(st) end)
+	end)
+	if okC and c1 then G13.conns[#G13.conns + 1] = c1 end
+
+	task.spawn(function()
+		while not G13.dead do
+			local ok, res = pcall(function() return remGet:InvokeServer() end)
+			if ok and type(res) == "table" then accept(res) end
+			task.wait(1)
+		end
+	end)
+
+	--───────────────────────── AUTO CHUTE ──────────────────────────────
+	local function tryShot(srvNow, now)
+		local cfg = Config.G13Shot
+		if not (cfg and cfg.Enabled == true) then return end
+		local st = G13.state
+		if type(st) ~= "table" then return end
+		if st.Role ~= "Shooter" or st.Phase ~= "Ready" then return end
+		if st.Shot ~= nil or st.ProductRetake then return end
+		if st.Mode == "Tutorial" or st.Mode == "CornerChallenge" then return end
+		if st.InputMode and st.InputMode ~= "DirectAim" then return end
+		local geo = st.Geometry
+		if type(geo) ~= "table" or not st.MatchId or not st.AttemptId then return end
+		if G13.shotAttempt == st.AttemptId then
+			if (G13.shotTries or 0) >= 3 then return end
+			if now - G13.shotSentAt < 1.2 then return end
+			G13.shotAttempt = nil
+		end
+		if now - G13.shotSentAt < 0.3 then return end
+		if G13.shotTryAttempt ~= st.AttemptId then
+			G13.shotTryAttempt = st.AttemptId
+			G13.shotTries = 0
+		end
+		local lockUntil = tonumber(geo.AssistLockUntil)
+		if lockUntil and srvNow < lockUntil then return end
+
+		local kc = keeperCenter(geo, st)
+		local kX = keeperXAt(st, srvNow)
+
+		if cfg.Wait ~= false then
+			if G13.readyAttempt ~= st.AttemptId then
+				G13.readyAttempt = st.AttemptId
+				G13.readyAt = now
+			end
+			local waitMax = math.clamp(tonumber(cfg.WaitMax) or 4, 0, 12)
+			if math.abs(kX - kc.X) < 1.2 and (now - (G13.readyAt or now)) < waitMax then
+				return
+			end
+		end
+
+		local gcX = kc.X
+		if typeof(geo.GoalCenter) == "Vector3" then gcX = geo.GoalCenter.X end
+		local gw = tonumber(geo.GoalWidth) or TUNE.GoalWidth
+		local gh = tonumber(geo.GoalHeight) or TUNE.GoalHeight
+		local fy = tonumber(geo.FloorY) or 0.35
+		local gz = tonumber(geo.GoalZ) or (64.09836 - TUNE.GoalDistance)
+		local br = tonumber(geo.BallRadius) or TUNE.BallRadius
+		local gL = tonumber(geo.GoalLeft) or (gcX - gw * 0.5)
+		local gR = tonumber(geo.GoalRight) or (gcX + gw * 0.5)
+		local gTop = tonumber(geo.GoalTop) or (fy + gh)
+		local mX = br + 0.35
+		local xL, xR = gL + mX, gR - mX
+		local yLow = fy + br + 0.35
+		local yHigh = gTop - br - 0.35
+		local yMid = fy + gh * 0.5
+
+		local aim = cfg.Aim or "Far"
+		local wantX
+		if aim == "Left" then
+			wantX = xL
+		elseif aim == "Right" then
+			wantX = xR
+		elseif aim == "Alt" then
+			G13.alt = not G13.alt
+			wantX = G13.alt and xL or xR
+		else
+			local dL, dR = math.abs(xL - kX), math.abs(xR - kX)
+			if math.abs(dL - dR) < 0.3 then
+				G13.alt = not G13.alt
+				wantX = G13.alt and xL or xR
+			else
+				wantX = (dL >= dR) and xL or xR
+			end
+		end
+		local hh = cfg.Height or "Low"
+		local wantY = yLow
+		if hh == "High" then wantY = yHigh elseif hh == "Mid" then wantY = yMid end
+		local desired = Vector3.new(wantX, wantY, gz)
+
+		local dxT = wantX - gcX
+		local cSign = 1
+		if dxT >= 0 then cSign = -1 end
+		local useCurve = cfg.Curve ~= false
+		local power = math.clamp((tonumber(cfg.Power) or 100) / 100, 0.3, 1)
+		local samples, an = makeSamples(power, useCurve and 1 or 0, cSign)
+		if not samples or not an then
+			G13.note = "chute: samples invalidos"
+			return
+		end
+
+		local err = G13.aimErr or Vector3.new(0, 0, 0)
+		local sent = desired - err
+		sent = Vector3.new(
+			math.clamp(sent.X, gL + br + 0.1 - err.X, gR - br - 0.1 - err.X),
+			math.clamp(sent.Y, fy + br + 0.1 - err.Y, gTop - br - 0.1 - err.Y),
+			gz)
+
+		G13.shotAttempt = st.AttemptId
+		G13.shotTries = (G13.shotTries or 0) + 1
+		G13.shotSentAt = now
+		G13.shotSentTarget = sent
+		G13.shotCal = nil
+		G13.nShots = G13.nShots + 1
+		G13.note = string.format("chute: alvo (%.1f, %.1f) curva %+.2f pwr %.2f", sent.X, sent.Y, an.curveInput, an.power)
+		local ok = pcall(function()
+			remShot:FireServer({
+				MatchId = st.MatchId,
+				AttemptId = st.AttemptId,
+				samples = samples,
+				target = sent,
+			})
+		end)
+		if not ok then G13.note = "chute: FireServer falhou" end
+	end
+
+	--───────────────────────── AUTO DEFESA ─────────────────────────────
+	local function stepDefense(srvNow)
+		local cfg = Config.G13Defense
+		if not (cfg and cfg.Enabled == true) then return end
+		local st = G13.state
+		if type(st) ~= "table" or st.Role ~= "Goalkeeper" then return end
+		if st.Phase ~= "RunUp" and st.Phase ~= "Flying" and st.Phase ~= "Physics" then return end
+		if st.SaveKind == "Catch" then return end
+		local shot = st.Shot
+		if type(shot) ~= "table" or typeof(shot.origin) ~= "Vector3" or typeof(shot.target) ~= "Vector3" then return end
+		if type(shot.startTime) ~= "number" or type(shot.duration) ~= "number" then return end
+		local key = tostring(st.AttemptId) .. "|" .. tostring(shot.startTime)
+		if G13.diveKey == key then return end
+		local geo = st.Geometry
+		if type(geo) ~= "table" then return end
+		local prof = st.KeeperProfile
+		if type(prof) ~= "table" then return end
+
+		local dive0 = st.Dive
+		if type(dive0) == "table" and type(dive0.StartTime) == "number" then
+			local land = tonumber(dive0.LandingTime)
+			if not land then
+				land = (tonumber(dive0.Travel) or MT.DiveTravelMax) + (dive0.LowDive and 0 or MT.DiveFallTime)
+			end
+			local rec = dive0.StartTime + land + MT.DiveGroundPause + MT.DiveRecovery + MT.DiveRepeatDelay
+			if srvNow < rec then return end
+		end
+
+		local kc = keeperCenter(geo, st)
+		local oz, tz = shot.origin.Z, shot.target.Z
+		if oz - tz <= 0.5 then return end
+		local scale = tonumber(geo.KeeperSizeScale) or 1
+		local contactZ = kc.Z + 1.25 * scale
+		local s = (oz - contactZ) / (oz - tz)
+		if s <= 0.01 or s >= 1 then return end
+		local cross = ownShotPos(shot, s)
+		local tCross = shot.startTime + s * shot.duration
+		if srvNow >= tCross then return end
+
+		local kX = keeperXAt(st, srvNow)
+		local origin = Vector3.new(kX, kc.Y, kc.Z)
+		local reach0 = tonumber(prof.Reach) or (MT.DiveReach * MT.HumanDiveRangeMultiplier)
+		local height0 = tonumber(prof.Height) or MT.DiveHeight
+		local dx = cross.X - origin.X
+		local dy = cross.Y - origin.Y
+
+		local sx = math.abs(dx) / math.max(reach0, 0.01)
+		local sy = dy / math.max(height0, 0.01)
+		local low = dy <= 0.25
+		if low and math.abs(dx) < 1.8 then
+			-- bola praticamente no corpo do goleiro: qualquer dive teria que
+			-- andar pelo menos DiveMinReachScale*Reach (~3) e sairia de cima
+			-- dela; parado o corpo/maos defende.
+			G13.diveKey = key
+			G13.diveAttempt = st.AttemptId
+			G13.note = string.format("defesa: bola no corpo (dx %.2f) - sem dive", dx)
+			return
+		end
+		local sc = sx
+		if not low then sc = math.max(sx, sy) end
+		local power = math.clamp((sc - MT.DiveMinReachScale) / (1 - MT.DiveMinReachScale), 0, 1)
+		local sp = MT.DiveMinReachScale + (1 - MT.DiveMinReachScale) * power
+		local reachP = reach0 * sp
+		local heightP = height0 * sp
+		local dirX, dirY
+		if low then
+			dirY = 0
+			dirX = 1
+			if dx >= 0 then dirX = -1 end
+		else
+			dirX = -dx / math.max(reachP, 0.01)
+			dirY = dy / math.max(heightP, 0.01)
+			local m = math.max(math.abs(dirX), math.abs(dirY))
+			if m > 1 then dirX = dirX / m; dirY = dirY / m end
+			if dirY <= MT.LowDiveUpwardTolerance then
+				dirY = MT.LowDiveUpwardTolerance + 0.01
+				local mx = math.max(math.abs(dirX), dirY)
+				if mx > 0 then dirX = dirX / mx; dirY = dirY / mx end
+			end
+		end
+
+		local dragMag = MT.DiveThreshold + (0.6 - MT.DiveThreshold) * power
+		-- o server tira o Power do |Drag| (KeeperPullMath.Strength) e a
+		-- Direction do Drag normalizado por Chebyshev; (dirX, dirY) tem
+		-- Chebyshev 1 mas nao e unitario -> normaliza na euclidiana antes
+		-- de multiplicar pelo modulo, senao o Power sai maior que o pedido.
+		local dn = math.sqrt(dirX * dirX + dirY * dirY)
+		if dn < 0.000001 then dn = 1 end
+		local drag = Vector2.new(dirX / dn * dragMag, -dirY / dn * dragMag)
+		local dive = {
+			Direction = Vector2.new(dirX, dirY),
+			LowDive = low,
+			Power = power,
+			Speed = power,
+			Reach = reachP,
+			Height = heightP,
+			MoveSpeed = (tonumber(prof.MoveSpeed) or 15.3) * (MT.DiveStrokePaceLow + (MT.DiveStrokePaceHigh - MT.DiveStrokePaceLow) * power),
+			Origin = origin,
+			InputMode = "ContextSwipe",
+		}
+		keeperConfigure(geo, dive)
+
+		local lead = math.clamp(tonumber(cfg.Lead) or 0.05, 0, 0.2)
+		local tSend = tCross - dive.Travel - lead
+		local contactStart = math.min(dive.Travel * MT.GloveContactStart, MT.KeeperLeadReachTime)
+		local contactHold = MT.GloveContactHold
+		if srvNow >= tCross - contactStart then return end
+		if srvNow < tSend then return end
+		if (tCross - srvNow) > dive.Travel + contactHold + 0.06 then return end
+
+		G13.diveKey = key
+		G13.diveAttempt = st.AttemptId
+		G13.diveSentAt = srvNow
+		G13.divePlan = { drag = drag, travel = dive.Travel, tCross = tCross, cross = cross, power = power, low = low,
+			originX = origin.X, target = dive.Target }
+		G13.nDives = G13.nDives + 1
+		G13.note = string.format("defesa: cross (%.1f, %.1f) travel %.2f pwr %.2f %s", cross.X, cross.Y, dive.Travel, power, low and "baixo" or "alto")
+		remDive:FireServer({
+			MatchId = st.MatchId,
+			AttemptId = st.AttemptId,
+			Drag = drag,
+			ReleasedAt = srvNow,
+		})
+	end
+
+	--───────────────────────── ESP TRAJETORIA ──────────────────────────
+	local function hideTraj()
+		local g = G13.traj
+		if not g then return end
+		for i = 1, #g.lines do
+			if g.lines[i] then g.lines[i].Visible = false end
+		end
+		if g.mark then g.mark.Visible = false end
+		if g.cross then g.cross.Visible = false end
+	end
+
+	local function trajObjs()
+		local g = G13.traj
+		if g then return g end
+		g = { lines = {}, mark = nil, cross = nil }
+		local okD = pcall(function() return Drawing ~= nil end)
+		if not (okD and Drawing) then return nil end
+		for i = 1, 28 do
+			local ok, ln = pcall(function() return Drawing.new("Line") end)
+			if ok and ln then
+				ln.Thickness = 2.2
+				ln.Transparency = 1
+				ln.Visible = false
+				g.lines[i] = ln
+			end
+		end
+		local okM, c = pcall(function() return Drawing.new("Circle") end)
+		if okM and c then
+			c.Thickness = 2
+			c.Filled = false
+			c.NumSides = 20
+			c.Radius = 9
+			c.Visible = false
+			g.mark = c
+		end
+		local okC, c2 = pcall(function() return Drawing.new("Circle") end)
+		if okC and c2 then
+			c2.Thickness = 2
+			c2.Filled = false
+			c2.NumSides = 4
+			c2.Radius = 8
+			c2.Visible = false
+			g.cross = c2
+		end
+		G13.traj = g
+		return g
+	end
+
+	local function drawTraj(st)
+		local cfg = Config.G13Traj
+		local shot = type(st) == "table" and st.Shot or nil
+		if not (cfg and cfg.Enabled == true) or type(shot) ~= "table" or typeof(shot.origin) ~= "Vector3" or typeof(shot.target) ~= "Vector3" then
+			hideTraj()
+			return
+		end
+		local g = trajObjs()
+		if not g then return end
+		local color = Color3.fromRGB(80, 220, 255)
+		if st.Role == "Goalkeeper" then color = Color3.fromRGB(255, 150, 40) end
+		local prev = nil
+		local used = 0
+		local N = 28
+		for i = 0, N do
+			local s = i / N
+			local okP, p = pcall(ownShotPos, shot, s)
+			if okP and typeof(p) == "Vector3" then
+				local sp, okS = worldToScreen(p, false)
+				if okS and sp then
+					if prev then
+						used = used + 1
+						local ln = g.lines[used]
+						if ln then
+							ln.From = toDraw(prev)
+							ln.To = toDraw(sp)
+							ln.Color = color
+							ln.Visible = true
+						end
+					end
+					prev = sp
+				else
+					prev = nil
+				end
+			else
+				prev = nil
+			end
+		end
+		for i = used + 1, #g.lines do
+			if g.lines[i] then g.lines[i].Visible = false end
+		end
+		if g.mark then
+			if cfg.Mark ~= false then
+				local sp, okS = worldToScreen(shot.target, false)
+				if okS and sp then
+					g.mark.Position = toDraw(sp)
+					g.mark.Color = color
+					g.mark.Visible = true
+				else
+					g.mark.Visible = false
+				end
+			else
+				g.mark.Visible = false
+			end
+		end
+		if g.cross then
+			local geo = st.Geometry
+			local crossPos = nil
+			if type(geo) == "table" then
+				local kc = keeperCenter(geo, st)
+				local oz, tz = shot.origin.Z, shot.target.Z
+				if oz and tz and oz - tz > 0.5 then
+					local s = (oz - (kc.Z + 1.25 * (tonumber(geo.KeeperSizeScale) or 1))) / (oz - tz)
+					if s > 0.01 and s < 0.99 then
+						local okP, p = pcall(ownShotPos, shot, s)
+						if okP then crossPos = p end
+					end
+				end
+			end
+			if crossPos then
+				local sp, okS = worldToScreen(crossPos, false)
+				if okS and sp then
+					g.cross.Position = toDraw(sp)
+					g.cross.Color = Color3.fromRGB(255, 235, 90)
+					g.cross.Visible = true
+				else
+					g.cross.Visible = false
+				end
+			else
+				g.cross.Visible = false
+			end
+		end
+	end
+
+	--───────────────────────── LOOP ────────────────────────────────────
+	function G13.onFrame()
+		if G13.dead then return end
+		local okT, srvNow = pcall(function() return workspace:GetServerTimeNow() end)
+		if not okT or type(srvNow) ~= "number" then srvNow = os.clock() end
+		local now = os.clock()
+		local ok1 = pcall(tryShot, srvNow, now)
+		local ok2 = pcall(stepDefense, srvNow)
+		pcall(drawTraj, G13.state)
+		if not ok1 then G13.note = "erro chute" end
+		if not ok2 then G13.note = "erro defesa" end
+	end
+
+	function G13.shutdown()
+		G13.dead = true
+		for i = 1, #G13.conns do
+			pcall(function() G13.conns[i]:Disconnect() end)
+		end
+		G13.conns = {}
+		local g = G13.traj
+		if g then
+			for i = 1, #g.lines do
+				if g.lines[i] then pcall(function() g.lines[i]:Remove() end) end
+			end
+			if g.mark then pcall(function() g.mark:Remove() end) end
+			if g.cross then pcall(function() g.cross:Remove() end) end
+		end
+		G13.traj = nil
+	end
+end)()
+
 local function onFrame()
+	if NYX_IS_G13 then
+		-- jogo 13: auto chute/defesa e ESP da bola rodam no tick do _G.__NyxG13
+		local g13 = rawget(_G, "__NyxG13")
+		if g13 then pcall(g13.onFrame) end
+		return
+	end
 	if NYX_IS_G12 then
 		-- jogo 12: a logica roda no tick do _G.__NyxG12; sem aim/ESP generico
 		return
@@ -9498,7 +10417,7 @@ if IS_G12 then pcall(function()
 	if g and g.ensure then g.ensure() end
 end) end
 local hookedOk = false
-if not IS_G7 and not NYX_IS_G10 and not NYX_IS_G11 and hookmetamethod and getnamecallmethod and ((IS_G2 and Workspace.Spherecast) or Workspace.Raycast or IS_G9) then
+if not IS_G7 and not NYX_IS_G10 and not NYX_IS_G11 and not NYX_IS_G13 and hookmetamethod and getnamecallmethod and ((IS_G2 and Workspace.Spherecast) or Workspace.Raycast or IS_G9) then
 	pcall(function()
 		local oldName
 		oldName = hookmetamethod(game, "__namecall", function(self, ...)
@@ -9765,7 +10684,7 @@ if not IS_G7 and not NYX_IS_G10 and not NYX_IS_G11 and hookmetamethod and getnam
 		hookedOk = true
 	end)
 end
-if not IS_G7 and not IS_G8 and not NYX_IS_G10 and not NYX_IS_G11 and not hookedOk and hookfunction and ((IS_G2 and Workspace.Spherecast) or Workspace.Raycast) then
+if not IS_G7 and not IS_G8 and not NYX_IS_G10 and not NYX_IS_G11 and not NYX_IS_G13 and not hookedOk and hookfunction and ((IS_G2 and Workspace.Spherecast) or Workspace.Raycast) then
 	pcall(function()
 		if IS_G9 then
 			if G9.remoteThrow then
@@ -10149,6 +11068,10 @@ local function closeUI()
 	if NYX_IS_G12 then
 		local g12 = rawget(_G, "__NyxG12")
 		if g12 and g12.shutdown then pcall(g12.shutdown) end
+	end
+	if NYX_IS_G13 then
+		local g13 = rawget(_G, "__NyxG13")
+		if g13 and g13.shutdown then pcall(g13.shutdown) end
 	end
 	if g3FireBtnConn then pcall(function() g3FireBtnConn:Disconnect() end) end
 	if g3MouseConn then pcall(function() g3MouseConn:Disconnect() end) end
@@ -10932,7 +11855,7 @@ end)
 -- os ~200 locals do chunk principal; no G7 (Make Anything), G8 (luta +
 -- craft) e G9 (adagas) não cria nada.
 ;(function()
-if IS_G7 or IS_G8 or IS_G9 or NYX_IS_G10 or NYX_IS_G11 or NYX_IS_G12 then return end
+if IS_G7 or IS_G8 or IS_G9 or NYX_IS_G10 or NYX_IS_G11 or NYX_IS_G12 or NYX_IS_G13 then return end
 
 local PageAimbot = newTab("Aimbot", "Aimbot")
 local PageESP    = newTab("ESP", "ESP")
@@ -12315,6 +13238,135 @@ end)()
 				txt = string.format("alvo %s | atk %d | crit %d | parry %d | block %d | dodge %d | hit %d",
 					tostring(tn), g.nAtk or 0, g.nCrit or 0, c.Parry or 0, c.Block or 0, c.Dodge or 0, c.GetHit or 0)
 				if g.status and g.status ~= "" then txt = txt .. " | " .. g.status end
+			end
+			if status.Text ~= txt then status.Text = txt end
+			task.wait(0.25)
+		end
+	end)
+end)()
+
+-- Jogo 13 (FootballShot): aba Futebol — auto chute com curva, auto
+-- defesa do goleiro, ESP da trajetoria da bola e status.
+;(function()
+	if not NYX_IS_G13 then return end
+
+	local PageFut = newTab("Futebol13", "Futebol")
+
+	local function hint(text, h)
+		return new("TextLabel", {
+			Parent           = PageFut,
+			BackgroundTransparency = 1,
+			Size             = UDim2.new(1, 0, 0, h or 40),
+			Text             = text,
+			Font             = FONT,
+			TextSize         = 11,
+			TextColor3       = T.muted,
+			TextXAlignment   = Enum.TextXAlignment.Left,
+			TextYAlignment   = Enum.TextYAlignment.Top,
+			TextWrapped      = true,
+			LayoutOrder      = nextOrder(PageFut),
+		})
+	end
+
+	section(PageFut, "Auto chute (com curva)")
+
+	toggle(PageFut, "Auto chute no canto longe do goleiro", Config.G13Shot.Enabled == true, function(v)
+		Config.G13Shot.Enabled = v
+	end)
+
+	toggle(PageFut, "Curva maxima (engana o goleiro)", Config.G13Shot.Curve ~= false, function(v)
+		Config.G13Shot.Curve = v
+	end)
+
+	dropdown(PageFut, "Lado do alvo", { "Longe do goleiro", "Esquerda", "Direita", "Alternado" }, (function()
+		local m = Config.G13Shot.Aim
+		if m == "Left" then return "Esquerda" end
+		if m == "Right" then return "Direita" end
+		if m == "Alt" then return "Alternado" end
+		return "Longe do goleiro"
+	end)(), function(v)
+		if v == "Esquerda" then Config.G13Shot.Aim = "Left"
+		elseif v == "Direita" then Config.G13Shot.Aim = "Right"
+		elseif v == "Alternado" then Config.G13Shot.Aim = "Alt"
+		else Config.G13Shot.Aim = "Far" end
+	end)
+
+	dropdown(PageFut, "Altura do alvo", { "Baixo", "Meio", "Alto" }, (function()
+		local m = Config.G13Shot.Height
+		if m == "Mid" then return "Meio" end
+		if m == "High" then return "Alto" end
+		return "Baixo"
+	end)(), function(v)
+		if v == "Meio" then Config.G13Shot.Height = "Mid"
+		elseif v == "Alto" then Config.G13Shot.Height = "High"
+		else Config.G13Shot.Height = "Low" end
+	end)
+
+	slider(PageFut, "Forca do chute", 50, 100, 5, math.clamp(tonumber(Config.G13Shot.Power) or 100, 50, 100), " %", function(v)
+		Config.G13Shot.Power = v
+	end)
+
+	toggle(PageFut, "Esperar o goleiro sair do centro", Config.G13Shot.Wait ~= false, function(v)
+		Config.G13Shot.Wait = v
+	end)
+
+	slider(PageFut, "Espera maxima", 0, 12, 1, math.clamp(tonumber(Config.G13Shot.WaitMax) or 4, 0, 12), " s", function(v)
+		Config.G13Shot.WaitMax = v
+	end)
+
+	hint("Monta um swipe sintetico (60Hz, arco lateral) que o ShotMath.Analyze le como forca cheia + curveInput +-1 e manda RequestShot com o alvo no canto oposto ao goleiro. A curva joga a bola pro lado do goleiro e dobra pro canto. O AimOffset e medido do ShotState e descontado no chute seguinte.", 52)
+
+	section(PageFut, "Auto defesa (goleiro)")
+
+	toggle(PageFut, "Auto defesa (goleiro)", Config.G13Defense.Enabled == true, function(v)
+		Config.G13Defense.Enabled = v
+	end)
+
+	slider(PageFut, "Antecedencia da dive", 0, 20, 1, math.clamp(math.floor(((tonumber(Config.G13Defense.Lead) or 0.05) * 100) + 0.5), 0, 20), " cs", function(v)
+		Config.G13Defense.Lead = v / 100
+	end)
+
+	hint("Le o Shot do ShotState, calcula onde a bola cruza o plano do goleiro (ShotMath.Position) e escolhe direcao + forca da dive pra chegar exatamente nesse ponto no instante do cruzamento. Manda RequestDive com Drag e ReleasedAt.", 46)
+
+	section(PageFut, "ESP trajetoria da bola")
+
+	toggle(PageFut, "ESP trajetoria (prevista)", Config.G13Traj.Enabled == true, function(v)
+		Config.G13Traj.Enabled = v
+	end)
+
+	toggle(PageFut, "Marcador do alvo", Config.G13Traj.Mark ~= false, function(v)
+		Config.G13Traj.Mark = v
+	end)
+
+	hint("Desenha a trajetoria prevista da bola (ShotMath.Position) com o ponto onde ela cruza o plano do goleiro. Azul = teu chute, laranja = chute do adversario.", 32)
+
+	local status = new("TextLabel", {
+		Parent           = PageFut,
+		BackgroundTransparency = 1,
+		Size             = UDim2.new(1, 0, 0, 32),
+		Text             = "",
+		Font             = FONT,
+		TextSize         = 11,
+		TextColor3       = T.muted,
+		TextXAlignment   = Enum.TextXAlignment.Left,
+		TextYAlignment   = Enum.TextYAlignment.Top,
+		TextWrapped      = true,
+		LayoutOrder      = nextOrder(PageFut),
+	})
+	task.spawn(function()
+		while status.Parent do
+			local g = rawget(_G, "__NyxG13")
+			local txt = ""
+			if g then
+				local st = g.state
+				if st then
+					txt = string.format("%s | %s | chutes %d | dives %d | defesas %d",
+						tostring(st.Role or "-"), tostring(st.Phase or "-"),
+						g.nShots or 0, g.nDives or 0, g.nSaves or 0)
+				else
+					txt = "aguardando estado da partida..."
+				end
+				if g.note and g.note ~= "" then txt = txt .. " | " .. g.note end
 			end
 			if status.Text ~= txt then status.Text = txt end
 			task.wait(0.25)
