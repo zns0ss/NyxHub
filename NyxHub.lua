@@ -11895,17 +11895,16 @@ end)()
 --   proprio Tool do jogo (tag "Weapon", tag "HasAbility"); clicar ativa o
 --   Tool.Activated, que o engine replica pro server (o server valida o
 --   acerto pelo contato/direcao do stick).
---   Auto kill = kill aura: pega o Tool com tag Weapon (equipado ou no
---     Backpack e equips com Humanoid:EquipTool), procura o player vivo
---     mais perto dentro do slider "Alcance do alvo" (ignora Invicible e
---     morto). Se nao tem ninguem nesse alcance, nao faz nada (nada de
---     Activate no vazio). Com alvo dentro do alcance: cola nele (2.2
---     studs, encarando) e chama tool:Activate() no intervalo, respeitando
---     tool.Enabled, CanAttack e o cooldown que o server manda em
---     RE.ToolActivated. O alcance do slider e o alcance do hit.
+--   Auto kill = kill aura por reach (SEM teleporte): pega o Tool com tag
+--     Weapon (equipado ou no Backpack e equips com Humanoid:EquipTool),
+--     procura o player vivo mais perto dentro do slider "Alcance do alvo"
+--     (ignora Invicible e morto). Se nao tem ninguem nesse alcance, nao
+--     faz nada (nada de Activate no vazio). Com alvo dentro do alcance:
+--     so encara (CFrame lookAt local, nao muda posicao) e chama
+--     tool:Activate() no intervalo, respeitando tool.Enabled, CanAttack e
+--     o cooldown que o server manda em RE.ToolActivated.
 --   Auto eat: invoca RF.EatHeads no intervalo em task.spawn com lock.
---   Hitbox expander (Config.G16Hit) ficou como compat de config; o reach
---     agora e sempre o do kill aura.
+--   Hitbox expander (Config.G16Hit) ficou como compat de config.
 --   Sem aim/ESP generico do hub (onFrame retorna cedo pro G16).
 --══════════════════════════════════════════════════════════════════════
 ;(function()
@@ -12101,20 +12100,6 @@ end)()
 		return true
 	end
 
-	-- kill aura: cola o personagem no alvo (2.2 studs, encarando) antes do
-	-- Activate. O limite de distancia ja foi aplicado em findTarget (Range).
-	local function warpTo(myRoot, tgtRoot)
-		local p = myRoot.Position
-		local tp = tgtRoot.Position
-		local flat = Vector3.new(tp.X - p.X, 0, tp.Z - p.Z)
-		local d = flat.Magnitude
-		if d <= 3.2 then return false end
-		local dir = flat / d
-		local dest = Vector3.new(tp.X - dir.X * 2.2, p.Y, tp.Z - dir.Z * 2.2)
-		myRoot.CFrame = CFrame.lookAt(dest, Vector3.new(tp.X, p.Y, tp.Z))
-		return true
-	end
-
 	-- ── auto kill ──
 	local function stepKill(now)
 		local cfgK = Config.G16Kill
@@ -12156,12 +12141,6 @@ end)()
 		local wait = math.max(tonumber(cfgK.Delay) or 0.2, tonumber(G16.cd) or 0)
 		if now - G16.lastAtk < wait then return end
 		G16.lastAtk = now
-
-		-- kill aura: dentro do alcance, cola no alvo antes de ativar
-		local okW, warped = pcall(warpTo, myRoot, tgt.root)
-		if okW and warped then
-			G16.nReach = G16.nReach + 1
-		end
 
 		-- encara o alvo
 		if cfgK.Face ~= false and dist > 0.05 then
@@ -15615,7 +15594,7 @@ end)()
 		Config.G16Kill.Face = v
 	end)
 
-	hint("Kill aura: equipa o Tool com tag Weapon do character/Backpack, pega o player vivo mais perto dentro do alcance (ignora Invicible e morto), cola nele (2.2 studs, encarando) e chama tool:Activate() no intervalo (respeita tool.Enabled, CanAttack e o cooldown que o server manda em RE.ToolActivated). O Tool.Activated e replicado pelo engine pro server, que valida o acerto.", 62)
+	hint("Kill aura (reach, sem teleporte): equipa o Tool com tag Weapon do character/Backpack, pega o player vivo mais perto dentro do alcance (ignora Invicible e morto), encara o alvo e chama tool:Activate() no intervalo (respeita tool.Enabled, CanAttack e o cooldown do RE.ToolActivated).", 52)
 
 	section(PageStick, "Auto eat (EatHeads)")
 
@@ -15649,8 +15628,8 @@ end)()
 			if g then
 				local t = g.target
 				local tn = (t ~= nil and t.plr ~= nil) and t.plr.Name or "-"
-				txt = string.format("alvo %s | golpes %d | eat %d | reach %d",
-					tostring(tn), g.nAtk or 0, g.nEat or 0, g.nReach or 0)
+				txt = string.format("alvo %s | golpes %d | eat %d",
+					tostring(tn), g.nAtk or 0, g.nEat or 0)
 				if g.note and g.note ~= "" then txt = txt .. " | " .. g.note end
 			end
 			if status.Text ~= txt then status.Text = txt end
