@@ -11895,18 +11895,17 @@ end)()
 --   proprio Tool do jogo (tag "Weapon", tag "HasAbility"); clicar ativa o
 --   Tool.Activated, que o engine replica pro server (o server valida o
 --   acerto pelo contato/direcao do stick).
---   Auto kill: pega o Tool com tag Weapon (equipado ou no Backpack e
---     equips com Humanoid:EquipTool), escolhe o player vivo mais perto
---     (ignora Invicible e morto), encara o alvo (HumanoidRootPart.CFrame
---     lookAt, replica), segue com Humanoid:MoveTo e chama tool:Activate()
---     no intervalo (respeita tool.Enabled, CanAttack e o cooldown que o
---     server manda em RE.ToolActivated).
+--   Auto kill = kill aura: pega o Tool com tag Weapon (equipado ou no
+--     Backpack e equips com Humanoid:EquipTool), procura o player vivo
+--     mais perto dentro do slider "Alcance do alvo" (ignora Invicible e
+--     morto). Se nao tem ninguem nesse alcance, nao faz nada (nada de
+--     Activate no vazio). Com alvo dentro do alcance: cola nele (2.2
+--     studs, encarando) e chama tool:Activate() no intervalo, respeitando
+--     tool.Enabled, CanAttack e o cooldown que o server manda em
+--     RE.ToolActivated. O alcance do slider e o alcance do hit.
 --   Auto eat: invoca RF.EatHeads no intervalo em task.spawn com lock.
---   Hitbox expander especifico: o acerto e do server pelo contato do
---     stick/corpo, entao o expander e o reach: no golpe do auto kill, com
---     alvo entre ~3 e Hit.Reach studs, o personagem e posicionado encostado
---     no alvo (2.2 studs, encarando) antes do tool:Activate() — o alcance
---     efetivo do stab vira o slider.
+--   Hitbox expander (Config.G16Hit) ficou como compat de config; o reach
+--     agora e sempre o do kill aura.
 --   Sem aim/ESP generico do hub (onFrame retorna cedo pro G16).
 --══════════════════════════════════════════════════════════════════════
 ;(function()
@@ -12102,13 +12101,14 @@ end)()
 		return true
 	end
 
-	-- reach no golpe: encosta o personagem no alvo antes do Activate
-	local function reachTo(myRoot, tgtRoot, reach)
+	-- kill aura: cola o personagem no alvo (2.2 studs, encarando) antes do
+	-- Activate. O limite de distancia ja foi aplicado em findTarget (Range).
+	local function warpTo(myRoot, tgtRoot)
 		local p = myRoot.Position
 		local tp = tgtRoot.Position
 		local flat = Vector3.new(tp.X - p.X, 0, tp.Z - p.Z)
 		local d = flat.Magnitude
-		if d <= 3.2 or d > reach then return false end
+		if d <= 3.2 then return false end
 		local dir = flat / d
 		local dest = Vector3.new(tp.X - dir.X * 2.2, p.Y, tp.Z - dir.Z * 2.2)
 		myRoot.CFrame = CFrame.lookAt(dest, Vector3.new(tp.X, p.Y, tp.Z))
@@ -12133,7 +12133,10 @@ end)()
 		local range = math.clamp(tonumber(cfgK.Range) or 60, 3, 300)
 		local tgt = findTarget(myRoot, range)
 		G16.target = tgt
-		if tgt == nil then return end
+		if tgt == nil then
+			G16.note = ""
+			return
+		end
 
 		local tool = ensureWeapon(ch, hum)
 		if tool == nil then
@@ -12146,17 +12149,6 @@ end)()
 		local flat = Vector3.new(tp.X - myPos.X, 0, tp.Z - myPos.Z)
 		local dist = flat.Magnitude
 
-		-- segue o alvo
-		if cfgK.Chase ~= false and dist > 4.5 and now - G16.lastMove >= 0.1 then
-			G16.lastMove = now
-			pcall(function() hum:MoveTo(tp) end)
-		end
-
-		-- encara o alvo
-		if cfgK.Face ~= false and dist > 0.05 then
-			facePoint(myRoot, tp)
-		end
-
 		-- ataca no ritmo (tool.Enabled false / CanAttack false = cooldown do jogo)
 		local okCA, canAttack = pcall(function() return ch:GetAttribute("CanAttack") end)
 		if okCA and canAttack == false then return end
@@ -12165,14 +12157,15 @@ end)()
 		if now - G16.lastAtk < wait then return end
 		G16.lastAtk = now
 
-		-- hitbox expander (reach): encosta antes de ativar
-		if Config.G16Hit ~= nil and Config.G16Hit.Enabled == true then
-			local reach = math.clamp(tonumber(Config.G16Hit.Reach) or 14, 3, 40)
-			local okW, warped = pcall(reachTo, myRoot, tgt.root, reach)
-			if okW and warped then
-				G16.nReach = G16.nReach + 1
-				facePoint(myRoot, tgt.root.Position)
-			end
+		-- kill aura: dentro do alcance, cola no alvo antes de ativar
+		local okW, warped = pcall(warpTo, myRoot, tgt.root)
+		if okW and warped then
+			G16.nReach = G16.nReach + 1
+		end
+
+		-- encara o alvo
+		if cfgK.Face ~= false and dist > 0.05 then
+			facePoint(myRoot, tp)
 		end
 
 		local okA = pcall(function() tool:Activate() end)
@@ -15581,8 +15574,8 @@ end)()
 	end)
 end)()
 
--- Jogo 16 (placeId 136372246050123, STICK BATTLES): aba Stick — auto kill,
--- auto eat (EatHeads) e hitbox expander (reach no golpe).
+-- Jogo 16 (placeId 136372246050123, STICK BATTLES): aba Stick — kill aura
+-- (auto kill no alcance), auto eat (EatHeads).
 ;(function()
 	if not NYX_IS_G16 then return end
 
@@ -15606,7 +15599,7 @@ end)()
 
 	section(PageStick, "Auto kill")
 
-	toggle(PageStick, "Auto kill (stick automatico)", Config.G16Kill.Enabled == true, function(v)
+	toggle(PageStick, "Auto kill (kill aura)", Config.G16Kill.Enabled == true, function(v)
 		Config.G16Kill.Enabled = v
 	end)
 
@@ -15618,15 +15611,11 @@ end)()
 		Config.G16Kill.Delay = v
 	end)
 
-	toggle(PageStick, "Seguir o alvo (MoveTo)", Config.G16Kill.Chase ~= false, function(v)
-		Config.G16Kill.Chase = v
-	end)
-
 	toggle(PageStick, "Encarar o alvo", Config.G16Kill.Face ~= false, function(v)
 		Config.G16Kill.Face = v
 	end)
 
-	hint("Equipa o Tool com tag Weapon do character/Backpack, encara o player vivo mais perto (ignora Invicible e morto), segue com Humanoid:MoveTo e chama tool:Activate() no intervalo (respeita tool.Enabled, CanAttack e o cooldown que o server manda em RE.ToolActivated). O Tool.Activated e replicado pelo engine pro server, que valida o acerto.", 62)
+	hint("Kill aura: equipa o Tool com tag Weapon do character/Backpack, pega o player vivo mais perto dentro do alcance (ignora Invicible e morto), cola nele (2.2 studs, encarando) e chama tool:Activate() no intervalo (respeita tool.Enabled, CanAttack e o cooldown que o server manda em RE.ToolActivated). O Tool.Activated e replicado pelo engine pro server, que valida o acerto.", 62)
 
 	section(PageStick, "Auto eat (EatHeads)")
 
@@ -15639,18 +15628,6 @@ end)()
 	end)
 
 	hint("Invoca o RF WeaponManager.RF.EatHeads no intervalo (o mesmo do E / botao EatHeads). O server decide se come a cabeca mais perto.", 34)
-
-	section(PageStick, "Hitbox expander")
-
-	toggle(PageStick, "Hitbox expander (reach no golpe)", Config.G16Hit.Enabled == true, function(v)
-		Config.G16Hit.Enabled = v
-	end)
-
-	slider(PageStick, "Alcance do expander", 3, 40, 1, math.clamp(tonumber(Config.G16Hit.Reach) or 14, 3, 40), " st", function(v)
-		Config.G16Hit.Reach = v
-	end)
-
-	hint("O acerto e validado no server pelo contato do stick/corpo. No golpe do auto kill, se o alvo esta entre ~3 e o alcance do expander, o personagem e posicionado encostado nele (2.2 studs, encarando) antes do tool:Activate() — o alcance efetivo do stab vira o slider. Se o server te puxar de volta (anti-teleporte), abaixa o alcance.", 62)
 
 	local status = new("TextLabel", {
 		Parent           = PageStick,
