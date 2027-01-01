@@ -193,6 +193,10 @@ NYX_IS_G14 = game.PlaceId == 11379739543
 -- (KickTypes.encodeDive + DiveRequest) e ESP da trajetoria (BallSim).
 -- Global pelo mesmo motivo do G10..G14 (teto de 200 locals).
 NYX_IS_G15 = game.PlaceId == 90239676899561
+-- Jogo 16: STICK BATTLES (placeId 136372246050123 / universe 7691800287):
+-- auto kill (Tool Activate), auto eat (WeaponManager RF.EatHeads) e
+-- hitbox expander (reach no golpe). Global pelo mesmo motivo do G10..G15.
+NYX_IS_G16 = (game.PlaceId == 136372246050123) or (game.GameId == 7691800287)
 
 while not Camera do
 	task.wait(0.1)
@@ -416,26 +420,43 @@ local Config = {
 		Highlight = false,
 		Info      = true,
 	},
-	-- Jogo 15 (futebol 1v1, placeId 90239676899561): auto chute com
-	-- curva e forca (Swipe.synthesize -> encodeShot -> ShotRequest), auto
-	-- defesa do goleiro (encodeDive -> DiveRequest) e ESP da trajetoria
-	-- da bola (BallSim.simulate). Power/CurveAmount em % (0..100),
-	-- Delay em segundos, Lead em centesimos de segundo.
+	-- Jogo 15 (futebol 1v1, placeId 90239676899561): porte do
+	-- KeeperDuel_RS v11 — auto chute (Swipe.synthesize -> encodeShot ->
+	-- ShotRequest, curva e forca maximas 1.0), auto defesa do goleiro
+	-- (encodeDive -> DiveRequest + KeeperAim), ESP da trajetoria
+	-- (Match.shotFrames + Track + Pitch.toWorld) e auto curva no chute
+	-- manual (hook do ShotRequest.FireServer).
 	G15Shot = {
 		Enabled     = false,
-		Curve       = true,
-		CurveAmount = 85,
+		AutoCurve   = true,
+		CurveAmount = 100,
 		Power       = 100,
-		Delay       = 0.6,
-		Retry       = true,
 	},
 	G15Defense = {
 		Enabled = false,
-		Lead    = 6,
 	},
 	G15Traj = {
 		Enabled = true,
-		Mark    = true,
+	},
+	-- Jogo 16 (STICK BATTLES, placeId 136372246050123): auto kill (equipa o
+	-- stick tag Weapon, encara, segue e chama tool:Activate()), auto eat
+	-- (WeaponManager RF.EatHeads no intervalo) e hitbox expander (reach no
+	-- golpe: encosta o personagem no alvo dentro de Hit.Reach antes do
+	-- Activate). Delay/Reach em segundos/studs.
+	G16Kill = {
+		Enabled = false,
+		Range   = 60,
+		Delay   = 0.2,
+		Chase   = true,
+		Face    = true,
+	},
+	G16Eat = {
+		Enabled = false,
+		Delay   = 0.5,
+	},
+	G16Hit = {
+		Enabled = false,
+		Reach   = 14,
 	},
 	-- nil = detecta sozinho pelo cutout/insets.
 	-- Se em outro aparelho continuar torto, fixe o valor.
@@ -11238,30 +11259,27 @@ end)()
 end)()
 
 --══════════════════════════════════════════════════════════════════════
--- JOGO 15 (placeId 90239676899561): futebol 1v1 — auto chute com curva,
---   auto defesa do goleiro e ESP da trajetoria da bola.
---   Dump (placeVersion 160): remotes em ReplicatedStorage.Remotes —
---   ShotRequest/DiveRequest recebem buffer (116 B / 18 B), MatchState e
---   ShotResult sao S2C. Modulos do jogo em ReplicatedStorage.Shared:
---     Physics.KickTypes   encodeShot/decodeShot (24 pontos), encodeDive
---     Input.Swipe         synthesize(target, curl, power, ctx) -> points,
---                         durMs; toSamples(); resample() -> 24 pontos, durMs;
---                         ctxFromShot(); analyze() -> params
---     Physics.BallSim     simulate(spot, params, wall, dive, {k=k}) ->
---                         frames, crossing{x,y}, tCross, tEnd, outcome
---     Physics.Pitch       Goal {HalfWidth=4.2, Height=2.8}, wallFor,
---                         spot, keeperHome; Config.Keeper/Rules
---   Chute: Swipe.synthesize (mira no canto mais longe do goleiro, curva
---     e forca do config) -> toSamples -> resample -> encodeShot -> valida
---     no pipeline do servidor (decodeShot -> ctxFromShot -> analyze ->
---     simulate = "goal") -> ShotRequest:FireServer(buf). Se o server
---     rejeitar (MatchState op="reject"), tenta o proximo alvo.
---   Defesa: MatchState op="flight" traz params/k; simulate(BallSim) ->
---     ponto onde a bola cruza o plano do gol -> KeeperReach.clampTarget/
---     classify -> encodeDive(tk = tCross - viagem - lead) ->
---     DiveRequest:FireServer(buf).
---   ESP: desenha sim.frames (BallSim) e o ponto de cruzamento no gol.
---   Sem aim/ESP generico do hub (onFrame retorna cedo pro G15).
+-- JOGO 15 (placeId 90239676899561): futebol 1v1 — auto chute com curva e
+--   forca maximas, auto defesa do goleiro, ESP da trajetoria da bola e
+--   auto curva no chute manual.
+--   Logica igual ao KeeperDuel_RS.lua v11 (que funciona no jogo): o estado
+--   vem do Controller Match do proprio jogo (TurnBegan/Resolved/WindowOpened,
+--   isReady/flight/shotFrames/inMatch/spot) e os pacotes usam os modulos
+--   Shared.Physics (KickTypes, KeeperDrag, Pitch, Track), Shared.Input.Swipe,
+--   Shared.Config.Ball/Keeper e Shared.Net.Remotes (ShotRequest, DiveRequest,
+--   KeeperAim).
+--   Chute: Swipe.synthesize(target, curl, power, {mode,aspect,spot,lens}) ->
+--     encodeShot -> ShotRequest. Alvo: canto alternado com margem do poste,
+--     altura 0.25..0.55, curva e forca 1.0.
+--   Defesa: WindowOpened abre a janela; todo tick tenta Match.flight() ate
+--     ter crossing/tCross/kickAt -> tk = tCross - (agora - kickAt) ->
+--     encodeDive -> DiveRequest. KeeperAim continuo (~60Hz) com rampa local
+--     (KeeperDrag.absoluteTarget/encodeSample).
+--   ESP: Match.shotFrames() + Track.duration/sample + Pitch.toWorld em
+--     ScreenGui proprio (DisplayOrder 999, sem Drawing/toDraw -> nao desloca
+--     com o cutout), linha grossa e bolinha no fim da trajetoria.
+--   Auto curva: hookfunction/replaceclosure no ShotRequest.FireServer; todo
+--     chute MANUAL e re-sintetizado com pickShotTarget (curva/forca max).
 --══════════════════════════════════════════════════════════════════════
 ;(function()
 	if not NYX_IS_G15 then return end
@@ -11269,539 +11287,517 @@ end)()
 	local G15 = {
 		dead = false,
 		conns = {},
-		matchId = nil,
-		mySeat = nil,
-		turn = nil,
-		simShot = nil,
+		turnId = nil,
+		role = nil,
+		spot = nil,
+		resolved = false,
 		lastShotTurn = nil,
 		lastDiveTurn = nil,
-		shotCheckAt = 0,
+		pendingDiveTurn = nil,
+		lastShotSide = nil,
+		keeperAimLast = 0,
+		keeperTurnBase = nil,
+		keeperSentX = 0,
+		keeperSentY = nil,
 		note = "",
 		nShots = 0,
 		nDives = 0,
-		nSaves = 0,
-		traj = nil,
+		espgui = nil,
+		trajFrames = {},
+		ballDot = nil,
+		hookOn = false,
 	}
 	_G.__NyxG15 = G15
-	local verifyFails = 0
 
 	local function fixCfg()
 		local c = Config.G15Shot
 		if type(c) ~= "table" then c = {}; Config.G15Shot = c end
 		if type(c.Enabled) ~= "boolean" then c.Enabled = false end
-		if type(c.Curve) ~= "boolean" then c.Curve = true end
-		if type(c.CurveAmount) ~= "number" then c.CurveAmount = 85 end
+		if type(c.AutoCurve) ~= "boolean" then c.AutoCurve = true end
+		if type(c.CurveAmount) ~= "number" then c.CurveAmount = 100 end
 		if type(c.Power) ~= "number" then c.Power = 100 end
-		if type(c.Delay) ~= "number" then c.Delay = 0.6 end
-		if type(c.Retry) ~= "boolean" then c.Retry = true end
 		local d = Config.G15Defense
 		if type(d) ~= "table" then d = {}; Config.G15Defense = d end
 		if type(d.Enabled) ~= "boolean" then d.Enabled = false end
-		if type(d.Lead) ~= "number" then d.Lead = 6 end
 		local t = Config.G15Traj
 		if type(t) ~= "table" then t = {}; Config.G15Traj = t end
-		if type(t.Enabled) ~= "boolean" then t.Enabled = true end
-		if type(t.Mark) ~= "boolean" then t.Mark = true end
+		if type(t.Enabled) ~= "boolean" then t.Enabled = false end
 	end
 	fixCfg()
+
+	-- parametros fixos do script v11 (potencia/curva maximas que o motor aceita)
+	local SHOT_POWER = 1.0
+	local SHOT_CURVE = 1.0
+	local SHOT_H_MIN = 0.25
+	local SHOT_H_MAX = 0.55
+	local POST_MARGIN = 0.45
+	local KEEPER_HZ = 60
 
 	-- ── modulos do jogo ──
 	local RS = game:GetService("ReplicatedStorage")
 	local Shared = RS:WaitForChild("Shared", 20)
 	if not Shared then return end
-	local NetM = Shared:WaitForChild("Net", 10)
 	local PhyM = Shared:WaitForChild("Physics", 10)
 	local InpM = Shared:WaitForChild("Input", 10)
 	local CfgM = Shared:WaitForChild("Config", 10)
-	if not (NetM and PhyM and InpM and CfgM) then return end
-	local okReq, Remotes, KickTypes, Swipe, BallSim, Pitch, KeeperReach, KeeperCfg = pcall(function()
-		return require(NetM:WaitForChild("Remotes", 10)),
-			require(PhyM:WaitForChild("KickTypes", 10)),
-			require(InpM:WaitForChild("Swipe", 10)),
-			require(PhyM:WaitForChild("BallSim", 10)),
+	local NetM = Shared:WaitForChild("Net", 10)
+	local PS = LocalPlayer:WaitForChild("PlayerScripts", 20)
+	local CtrlM = PS and PS:WaitForChild("Controllers", 10)
+	if not (PhyM and InpM and CfgM and NetM and CtrlM) then return end
+	local okReq, KickTypes, KeeperDrag, Pitch, Track, Swipe, CfgBall, CfgKeeper, Remotes, Match = pcall(function()
+		return require(PhyM:WaitForChild("KickTypes", 10)),
+			require(PhyM:WaitForChild("KeeperDrag", 10)),
 			require(PhyM:WaitForChild("Pitch", 10)),
-			require(PhyM:WaitForChild("KeeperReach", 10)),
-			require(CfgM:WaitForChild("Keeper", 10))
+			require(PhyM:WaitForChild("Track", 10)),
+			require(InpM:WaitForChild("Swipe", 10)),
+			require(CfgM:WaitForChild("Ball", 10)),
+			require(CfgM:WaitForChild("Keeper", 10)),
+			require(NetM:WaitForChild("Remotes", 10)),
+			require(CtrlM:WaitForChild("Match", 10))
 	end)
-	if not (okReq and type(Remotes) == "table" and type(KickTypes) == "table" and type(Swipe) == "table"
-		and type(BallSim) == "table" and type(Pitch) == "table" and type(KeeperReach) == "table"
-		and type(KeeperCfg) == "table") then
-		warn("[Nyx] G15: modulos do futebol nao carregaram: " .. tostring(Remotes))
+	if not (okReq and type(KickTypes) == "table" and type(KeeperDrag) == "table" and type(Pitch) == "table"
+		and type(Track) == "table" and type(Swipe) == "table" and type(CfgBall) == "table"
+		and type(CfgKeeper) == "table" and type(Remotes) == "table" and type(Match) == "table") then
+		warn("[Nyx] G15: modulos do futebol nao carregaram: " .. tostring(KickTypes))
 		return
 	end
-	local okRem, remShot, remDive, remState = pcall(function()
-		return Remotes.ShotRequest, Remotes.DiveRequest, Remotes.MatchState
+	local okRem, remShot, remDive, remAim = pcall(function()
+		local function get(n)
+			if type(Remotes.get) == "function" then
+				local ok, r = pcall(Remotes.get, n)
+				if ok and r then return r end
+			end
+			return Remotes[n]
+		end
+		return get("ShotRequest"), get("DiveRequest"), get("KeeperAim")
 	end)
-	if not (okRem and remShot and remDive and remState) then
-		warn("[Nyx] G15: remotes do futebol nao encontrados: " .. tostring(remShot))
+	if not (okRem and remShot and remDive and remAim) then
+		warn("[Nyx] G15: remotes do futebol nao encontrados")
 		return
 	end
 
-	local function viewport()
-		local cam = workspace.CurrentCamera
-		return (cam and cam.ViewportSize) or Vector2.new(390, 844)
+	local rng = Random.new()
+
+	local function setNote(s)
+		G15.note = s
 	end
 
-	local function curMode()
-		local v = viewport()
-		return v.X > v.Y and "landscape" or "portrait"
+	--───────────────────────── EVENTOS DO JOGO ──────────────────────────
+	local function onTurn(turnId, role, spot)
+		G15.turnId = turnId
+		G15.role = role
+		G15.spot = spot
+		G15.resolved = false
+		G15.lastShotTurn = nil
+		G15.pendingDiveTurn = nil
+		G15.keeperSentX, G15.keeperSentY = 0, nil
+		setNote(string.format("turno %s (%s)", tostring(turnId), tostring(role)))
 	end
 
-	local function wallOf(T)
-		if not (T and type(T.wallRaw) == "table" and type(T.wallRaw.n) == "number" and T.wallRaw.n >= 1) then return nil end
-		local ok, w = pcall(Pitch.wallFor, T.spot, T.wallRaw.n, T.wallRaw.side)
-		if ok and type(w) == "table" then return w end
-		return nil
+	local function onResolved(_header)
+		G15.resolved = true
+		G15.pendingDiveTurn = nil
 	end
-
-	--───────────────────────── ESTADO ──────────────────────────────────
-	local function refreshRole()
-		local T = G15.turn
-		if T and T.role == "unknown" and T.shooterSeat and G15.mySeat then
-			T.role = (T.shooterSeat == G15.mySeat) and "shooter" or "keeper"
-		end
-	end
-
-	local function onState(st)
-		if type(st) ~= "table" then return end
-		local op = st.op
-		if op == "start" or op == "sync" then
-			if type(st.matchId) == "string" then G15.matchId = st.matchId end
-			if st.mySeat == 1 or st.mySeat == 2 then G15.mySeat = st.mySeat end
-			refreshRole()
-			if op == "start" then G15.turn = nil; G15.simShot = nil end
-			return
-		end
-		if op == "none" or op == "over" or op == "void" or op == "left" then
-			G15.turn = nil
-			G15.simShot = nil
-			return
-		end
-		if op == "rigs" then
-			if type(st.matchId) == "string" and G15.matchId and st.matchId ~= G15.matchId then return end
-			if (st.seat == 1 or st.seat == 2) and G15.mySeat == nil then
-				G15.mySeat = st.seat
-				refreshRole()
-			end
-			return
-		end
-		if op == "turn" then
-			local turnId = st.turnId
-			if type(turnId) ~= "number" then return end
-			local seat = st.shooterSeat
-			local spot
-			if typeof(st.spot) == "Vector3" then
-				spot = st.spot
-			elseif type(st.spot) == "number" then
-				local okS, sp = pcall(Pitch.spot, st.spot)
-				if okS then spot = sp end
-			end
-			if seat == nil or spot == nil or type(st.deadline) ~= "number" then return end
-			local role
-			if G15.mySeat == nil then role = "unknown"
-			elseif seat == G15.mySeat then role = "shooter"
-			else role = "keeper" end
-			local x0 = type(st.x0) == "number" and st.x0 or nil
-			if x0 == nil then
-				local ok, h = pcall(Pitch.keeperHome, spot)
-				if ok and type(h) == "number" then x0 = h else x0 = 0 end
-			end
-			G15.turn = {
-				turnId = turnId,
-				role = role,
-				shooterSeat = seat,
-				spot = spot,
-				startsAt = type(st.startsAt) == "number" and st.startsAt or 0,
-				inputAt = type(st.inputAt) == "number" and st.inputAt or nil,
-				deadline = st.deadline,
-				x0 = x0,
-				reach = type(st.reach) == "number" and st.reach or nil,
-				wallRaw = type(st.wall) == "table" and st.wall or nil,
-				kickAt = nil,
-				flight = nil,
-				shotFired = false,
-				rejected = false,
-				attempted = false,
-				done = false,
-				candIdx = 0,
-				cands = nil,
-			}
-			G15.turn.wall = wallOf(G15.turn)
-			G15.simShot = nil
-			G15.note = string.format("turno %s (%s)", tostring(turnId), role)
-			return
-		end
-		local T = G15.turn
-		if not T then return end
-		if op == "windup" then
-			if st.turnId == T.turnId and type(st.kickAt) == "number" then T.kickAt = st.kickAt end
-			return
-		end
-		if op == "flight" then
-			if st.turnId ~= T.turnId then return end
-			if T.role == "unknown" and T.shooterSeat and G15.mySeat == nil then
-				G15.mySeat = (T.shooterSeat == 1 and 2 or 1)
-				refreshRole()
-			end
-			T.flight = {
-				params = st.params,
-				k = type(st.k) == "number" and st.k or nil,
-				kickAt = type(st.kickAt) == "number" and st.kickAt or nil,
-			}
-			if T.kickAt == nil and T.flight.kickAt then T.kickAt = T.flight.kickAt end
-			if type(st.params) == "table" then
-				local opts = nil
-				if type(st.k) == "number" and st.k > 0 then opts = { k = st.k } end
-				local ok, sim = pcall(BallSim.simulate, T.spot, st.params, T.wall, nil, opts)
-				if ok and type(sim) == "table" then G15.simShot = sim end
-			end
-			return
-		end
-		if op == "reject" then
-			if st.turnId == T.turnId then
-				T.rejected = true
-				T.shotFired = false
-				if T.role == "unknown" and T.shooterSeat and G15.mySeat == nil then
-					G15.mySeat = (T.shooterSeat == 1 and 2 or 1)
-					refreshRole()
-				end
-				G15.note = "chute rejeitado: " .. tostring(st.code or "?")
-			end
-			return
-		end
-		if op == "result" then
-			if st.turnId == T.turnId then
-				local h = type(st.header) == "table" and st.header or nil
-				local out = h and tostring(h.outcome) or "?"
-				if T.role == "keeper" and T.flight and out == "save" then
-					G15.nSaves = G15.nSaves + 1
-				end
-				G15.note = "resultado: " .. out
-				G15.turn = nil
-				G15.simShot = nil
-			end
-			return
-		end
-	end
-
-	local okConn = pcall(function()
-		local c = remState.OnClientEvent:Connect(function(st)
-			local ok, err = pcall(onState, st)
-			if not ok then warn("[Nyx] G15 onState:", err) end
-		end)
-		if c then G15.conns[#G15.conns + 1] = c end
-	end)
-	if not okConn then G15.note = "MatchState: conexao falhou" end
 
 	--───────────────────────── AUTO CHUTE ──────────────────────────────
-	local function envelopeReach(y)
-		local env = KeeperCfg.Envelope
-		if type(env) ~= "table" or #env == 0 then return 3.5 end
-		if y <= env[1][1] then return env[1][2] end
-		for i = 2, #env do
-			if y <= env[i][1] then
-				local h0, r0 = env[i - 1][1], env[i - 1][2]
-				local h1, r1 = env[i][1], env[i][2]
-				local f = (y - h0) / math.max(h1 - h0, 1e-6)
-				return r0 + (r1 - r0) * f
-			end
-		end
-		return env[#env][2]
+	local function viewportModeAspect()
+		local cam = Workspace.CurrentCamera
+		local vp = (cam and cam.ViewportSize) or Vector2.new(1080, 1920)
+		local w, h = vp.X, vp.Y
+		if w < 2 or h < 2 then w, h = 1080, 1920 end
+		local aspect = w / math.max(h, 1)
+		local mode = (aspect < 1) and KickTypes.Modes.portrait or KickTypes.Modes.landscape
+		return mode, aspect
 	end
 
-	local function pickTargets(T)
-		local g = Pitch.Goal
-		local x0 = T.x0 or 0
-		local reach = (T.reach or 1) * envelopeReach(1.2)
-		local cands = {}
-		for ix = -3, 3 do
-			for iy = 0, 3 do
-				local x = (ix / 3) * (g.HalfWidth - 0.6)
-				local y = 0.45 + (iy / 3) * (g.Height - 0.9)
-				local score = math.abs(x - x0) / math.max(reach, 0.5) + y * 0.35 + math.random() * 0.1
-				cands[#cands + 1] = { x = x, y = y, score = score }
-			end
-		end
-		table.sort(cands, function(a, b) return a.score > b.score end)
-		return cands
+	local function currentLens()
+		local cam = Workspace.CurrentCamera
+		return cam and cam.FieldOfView or nil
 	end
 
-	-- Valida o chute pelo pipeline exato do servidor:
-	-- encode -> decode -> ctxFromShot -> analyze -> simulate.
-	local function verifyShot(T, payload)
-		local ok, buf = pcall(KickTypes.encodeShot, payload)
-		if not (ok and buf) then
-			verifyFails = verifyFails + 1
-			return nil, nil
+	local function pickShotTarget()
+		local goal = Pitch.Goal
+		local maxX = goal.HalfWidth - POST_MARGIN
+		local side
+		if G15.lastShotSide ~= nil then
+			side = -G15.lastShotSide
+		else
+			side = (rng:NextNumber() < 0.5) and -1 or 1
 		end
-		local okD, dec = pcall(KickTypes.decodeShot, buf)
-		if not (okD and type(dec) == "table") then
-			verifyFails = verifyFails + 1
-			return nil, buf
-		end
-		local okC, ctx2 = pcall(Swipe.ctxFromShot, dec, T.spot, "normal", nil, nil, nil, nil)
-		if not (okC and type(ctx2) == "table") then
-			verifyFails = verifyFails + 1
-			return nil, buf
-		end
-		local okA, params = pcall(Swipe.analyze, dec.points, dec.durMs, ctx2)
-		if not (okA and type(params) == "table") then
-			verifyFails = verifyFails + 1
-			return nil, buf
-		end
-		local okS, sim = pcall(BallSim.simulate, T.spot, params, T.wall, nil)
-		if not (okS and type(sim) == "table") then
-			verifyFails = verifyFails + 1
-			return nil, buf
-		end
-		if sim.outcome ~= "goal" then
-			verifyFails = verifyFails + 1
-			return nil, buf
-		end
-		verifyFails = 0
-		return sim, buf
+		G15.lastShotSide = side
+		local x = side * (maxX * (0.80 + rng:NextNumber() * 0.20))
+		local y = SHOT_H_MIN + rng:NextNumber() * (SHOT_H_MAX - SHOT_H_MIN)
+		-- curva sempre no maximo, do lado do alvo (igual ao v11)
+		local curl = side * math.clamp(SHOT_CURVE, -1, 1)
+		return Vector3.new(x, y, 0), curl, math.clamp(SHOT_POWER, 0, 1)
 	end
 
-	local function doShot(T)
-		if T.kickAt then return false end
-		if not T.cands then T.cands = pickTargets(T) end
-		local cfg = Config.G15Shot
-		local vp = viewport()
-		local ctx = {
-			mode = curMode(),
-			aspect = vp.X / math.max(vp.Y, 1),
-			spot = T.spot,
-			sens = "normal",
-			chip = false,
+	local function doAutoShot()
+		local okR, ready = pcall(Match.isReady)
+		if not (okR and ready) then return end
+		local turnId = G15.turnId
+		if turnId == nil or turnId == G15.lastShotTurn then return end
+
+		local mode, aspect = viewportModeAspect()
+		local target, curl, power = pickShotTarget()
+		local okSp, spot = pcall(function() return G15.spot or Match.spot() end)
+		if not okSp then spot = G15.spot end
+		local okSynth, swipe = pcall(Swipe.synthesize, target, curl, power, {
+			mode   = mode,
+			aspect = aspect,
+			spot   = spot,
+			lens   = currentLens(),
+		})
+		if not okSynth or swipe == nil or swipe.points == nil then
+			setNote("chute: synthesize falhou")
+			return
+		end
+		local payload = {
+			kind      = KickTypes.Kinds.match,
+			turnId    = turnId,
+			releaseAt = Workspace:GetServerTimeNow(),
+			aspect    = aspect,
+			mode      = mode,
+			flags     = 0,
+			durMs     = swipe.durMs,
+			points    = swipe.points,
 		}
-		local power = math.clamp((tonumber(cfg.Power) or 100) / 100, 0, 1)
-		local curve = 0
-		if cfg.Curve ~= false then
-			curve = math.clamp((tonumber(cfg.CurveAmount) or 85) / 100, 0, 1)
+		local okEnc, buf = pcall(KickTypes.encodeShot, payload)
+		if not okEnc or buf == nil then
+			setNote("chute: encodeShot falhou")
+			return
 		end
-		for i = T.candIdx + 1, #T.cands do
-			T.candIdx = i
-			local c = T.cands[i]
-			local target = Vector3.new(c.x, c.y, 0)
-			-- synthesize(target, curl, power, ctx): 2o arg = curva [-1..1], 3o = forca [0..1]
-			local okSyn, syn = pcall(Swipe.synthesize, target, curve, power, ctx)
-			if okSyn and type(syn) == "table" and syn.points then
-				local okS, samples = pcall(Swipe.toSamples, syn.points, syn.durMs, vp, 60)
-				if okS and samples then
-					local okR, rs = pcall(Swipe.resample, samples, vp)
-					if okR and type(rs) == "table" and rs.points and #rs.points == 24 then
-						local okNow, rel = pcall(function() return workspace:GetServerTimeNow() end)
-						if not okNow or type(rel) ~= "number" then rel = os.clock() end
-						local payload = {
-							kind = KickTypes.Kinds.match,
-							turnId = T.turnId,
-							releaseAt = rel,
-							aspect = ctx.aspect,
-							mode = Swipe.modeId(ctx.mode),
-							flags = 0,
-							durMs = rs.durMs,
-							points = rs.points,
-						}
-						local sim, buf = verifyShot(T, payload)
-						if sim and buf then
-							local okF = pcall(function() remShot:FireServer(buf) end)
-							T.shotFired = true
-							T.rejected = false
-							G15.simShot = sim
-							G15.nShots = G15.nShots + 1
-							if okF then
-								G15.note = string.format("chute: alvo (%.2f, %.2f) pwr %d%% curva %d%%",
-									c.x, c.y, math.floor(power * 100 + 0.5), math.floor(curve * 100 + 0.5))
-							else
-								G15.note = "chute: FireServer falhou"
-							end
-							return true
-						end
-					end
-				end
-			end
-		end
-		return false
-	end
-
-	local function stepShot(srvNow)
-		local cfg = Config.G15Shot
-		if not (cfg and cfg.Enabled == true) then return end
-		local T = G15.turn
-		if type(T) ~= "table" then return end
-		if T.role ~= "shooter" and T.role ~= "unknown" then return end
-		if T.shotFired and not T.rejected then return end
-		if T.done or T.kickAt ~= nil then return end
-		local now = os.clock()
-		if now - G15.shotCheckAt < 0.05 then return end
-		G15.shotCheckAt = now
-		local openAt = T.inputAt or T.startsAt or 0
-		if srvNow < openAt or srvNow >= T.deadline - 0.15 then return end
-		if not T.attempted then
-			local delay = math.clamp(tonumber(cfg.Delay) or 0.6, 0, 5)
-			if srvNow >= openAt + delay then
-				T.attempted = true
-				G15.lastShotTurn = T.turnId
-				if not doShot(T) then
-					if verifyFails > 0 then G15.note = "chute: nenhum alvo passou na validacao" end
-				end
-			end
-		elseif T.rejected then
-			T.rejected = false
-			T.shotFired = false
-			if cfg.Retry == false then
-				T.done = true
-			else
-				doShot(T)
-			end
+		G15.lastShotTurn = turnId
+		-- marca o chute automatico pro hook nao re-sintetizar de novo (senao
+		-- pickShotTarget roda 2x por chute e o lado alternado nao alterna)
+		G15.inAutoShot = true
+		local okF = pcall(function() remShot:FireServer(buf) end)
+		G15.inAutoShot = false
+		if okF then
+			G15.nShots = G15.nShots + 1
+			setNote(string.format("chute turno %s (pwr %.0f%% curva %.0f%%)", tostring(turnId), power * 100, curl * 100))
+		else
+			setNote("chute: FireServer falhou")
 		end
 	end
 
 	--───────────────────────── AUTO DEFESA ─────────────────────────────
-	local function tryDefend()
-		local cfg = Config.G15Defense
-		if not (cfg and cfg.Enabled == true) then return end
-		local T = G15.turn
-		if type(T) ~= "table" or T.role ~= "keeper" then return end
-		if not (T.flight and type(T.flight.params) == "table") then return end
-		if G15.lastDiveTurn == T.turnId then return end
-		local opts = nil
-		if T.flight.k then opts = { k = T.flight.k } end
-		local okS, sim = pcall(BallSim.simulate, T.spot, T.flight.params, T.wall, nil, opts)
-		if not (okS and type(sim) == "table") then return end
-		G15.simShot = sim
-		local cross = sim.crossing
-		if type(cross) ~= "table" or type(cross.x) ~= "number" or type(cross.y) ~= "number" then
-			cross = { x = 0, y = 1 }
+	local function classify(px, py, x0)
+		local c = CfgKeeper.Classify
+		if py < c.LowY then return "low" end
+		if py <= c.HighY then return "mid" end
+		return (math.abs(px - (x0 or 0)) < c.JumpX) and "jump" or "high"
+	end
+
+	local function sendKeeperAim(turnId, px, py)
+		local now = os.clock()
+		if now - G15.keeperAimLast < (1 / KEEPER_HZ) - 0.002 then return end
+		local dt = (G15.keeperAimLast == 0) and (1 / KEEPER_HZ) or (now - G15.keeperAimLast)
+		G15.keeperAimLast = now
+
+		if G15.keeperTurnBase == nil or G15.keeperTurnBase.turnId ~= turnId then
+			G15.keeperTurnBase = { turnId = turnId, t0 = Workspace:GetServerTimeNow() }
 		end
-		local x0 = T.x0 or 0
-		local okCl, px, py = pcall(KeeperReach.clampTarget, cross.x, cross.y, x0, T.reach or 1)
-		if not (okCl and type(px) == "number" and type(py) == "number") then return end
-		local okK, kind = pcall(KeeperReach.classify, px, py, x0)
-		if not (okK and type(kind) == "string") then return end
-		local dist = math.abs(px - x0)
-		local travel = (tonumber(KeeperCfg.StartDelay) or 0.08) + dist / math.max(tonumber(KeeperCfg.ArriveSpeed) or 7.45, 0.1)
-		local tCross = sim.tCross or sim.tEnd or 0.6
-		local lead = math.clamp((tonumber(cfg.Lead) or 6) / 100, 0, 0.5)
-		local tk = math.clamp(tCross - travel - lead, -2, 5)
-		local okE, buf = pcall(KickTypes.encodeDive, {
-			kind = KickTypes.Kinds.match,
-			turnId = T.turnId,
-			tk = tk,
-			px = px,
-			py = py,
-			diveKind = kind,
+		local t = Workspace:GetServerTimeNow() - G15.keeperTurnBase.t0
+
+		-- rampa: avanca no maximo SpeedX/SpeedY*dt por chamada em direcao ao
+		-- alvo real; o alvo final continua sendo o crossing de verdade
+		if G15.keeperSentY == nil then
+			G15.keeperSentX, G15.keeperSentY = px, CfgKeeper.Drag.StartY
+		end
+		local maxStepX = CfgKeeper.Drag.SpeedX * dt
+		local maxStepY = CfgKeeper.Drag.SpeedY * dt
+		G15.keeperSentX = G15.keeperSentX + math.clamp(px - G15.keeperSentX, -maxStepX, maxStepX)
+		G15.keeperSentY = G15.keeperSentY + math.clamp(py - G15.keeperSentY, -maxStepY, maxStepY)
+
+		local cx, cy = KeeperDrag.absoluteTarget(G15.keeperSentX, G15.keeperSentY)
+		local okEnc, buf = pcall(KeeperDrag.encodeSample, {
+			kind   = KickTypes.Kinds.match,
+			turnId = turnId,
+			t      = t,
+			x      = cx,
+			y      = cy,
 		})
-		if not (okE and buf) then
-			G15.note = "defesa: encodeDive falhou"
-			return
-		end
-		local okF = pcall(function() remDive:FireServer(buf) end)
-		if okF then
-			G15.lastDiveTurn = T.turnId
-			G15.nDives = G15.nDives + 1
-			G15.note = string.format("defesa: alvo (%.2f, %.2f) %s tk %.2f", px, py, kind, tk)
-		else
-			G15.note = "defesa: FireServer falhou"
+		if okEnc and buf ~= nil then
+			pcall(function() remAim:FireServer(buf) end)
 		end
 	end
 
-	--───────────────────────── ESP TRAJETORIA ──────────────────────────
-	local function hideTraj()
-		local g = G15.traj
-		if not g then return end
-		for i = 1, #g.lines do
-			if g.lines[i] then g.lines[i].Visible = false end
-		end
-		if g.mark then g.mark.Visible = false end
-	end
+	local function fireDive(turnId, px, py, tk)
+		local lim = KickTypes.DiveLimits
+		px = math.clamp(px, -lim.XMax, lim.XMax)
+		py = math.clamp(py, lim.YMin, lim.YMax)
+		tk = math.clamp(tk, lim.TkMin, lim.TkMax)
 
-	local function trajObjs()
-		local g = G15.traj
-		if g then return g end
-		g = { lines = {}, mark = nil }
-		local okD = pcall(function() return Drawing ~= nil end)
-		if not (okD and Drawing) then return nil end
-		for i = 1, 28 do
-			local ok, ln = pcall(function() return Drawing.new("Line") end)
-			if ok and ln then
-				ln.Thickness = 2.2
-				ln.Transparency = 1
-				ln.Visible = false
-				g.lines[i] = ln
+		local flight = Match.flight()
+		local x0 = flight and flight.x0 or 0
+		local diveKind = classify(px, py, x0)
+
+		local okEnc, buf = pcall(KickTypes.encodeDive, {
+			kind     = KickTypes.Kinds.match,
+			turnId   = turnId,
+			tk       = tk,
+			px       = px,
+			py       = py,
+			diveKind = diveKind,
+		})
+		if okEnc and buf ~= nil then
+			local okF = pcall(function() remDive:FireServer(buf) end)
+			if okF then
+				G15.nDives = G15.nDives + 1
+				setNote(string.format("dive turno %s tk %.3f (%.2f, %.2f) %s", tostring(turnId), tk, px, py, tostring(diveKind)))
 			end
 		end
-		local okM, c = pcall(function() return Drawing.new("Circle") end)
-		if okM and c then
-			c.Thickness = 2
-			c.Filled = false
-			c.NumSides = 20
-			c.Radius = 9
-			c.Visible = false
-			g.mark = c
-		end
-		G15.traj = g
-		return g
 	end
 
-	local function drawTraj()
-		local cfg = Config.G15Traj
-		local sim = G15.simShot
-		local T = G15.turn
-		if not (cfg and cfg.Enabled == true) or type(sim) ~= "table" or type(sim.frames) ~= "table" or #sim.frames < 2 then
+	-- dispara o dive de verdade; tenta tanto direto no WindowOpened (caso
+	-- raro onde flight ja chegou antes) quanto no poll do tick (caso normal)
+	local function tryFireDive(turnId)
+		if G15.pendingDiveTurn ~= turnId then return true end
+		if G15.turnId ~= turnId or G15.resolved then
+			G15.pendingDiveTurn = nil
+			return true
+		end
+		if G15.lastDiveTurn == turnId then
+			G15.pendingDiveTurn = nil
+			return true
+		end
+
+		local flight = Match.flight()
+		if flight == nil or flight.crossing == nil or flight.tCross == nil or flight.kickAt == nil then
+			return false -- ainda nao chegou, continua tentando no proximo frame
+		end
+		local crossing = flight.crossing
+
+		G15.lastDiveTurn = turnId
+		G15.pendingDiveTurn = nil
+		local now = Workspace:GetServerTimeNow()
+		local tk = flight.tCross - (now - flight.kickAt)
+		fireDive(turnId, crossing.x, crossing.y, tk)
+		return true
+	end
+
+	-- WindowOpened so ABRE a janela: o disparo acontece aqui ou no poll do
+	-- tick, o que vier primeiro (WindowOpened e o pacote do flight sao
+	-- envios de rede separados, sem ordem garantida)
+	local function onWindowOpened(turnId)
+		if not (Config.G15Defense and Config.G15Defense.Enabled == true) then return end
+		if G15.turnId ~= turnId or G15.resolved then return end
+		if G15.lastDiveTurn == turnId then return end
+		G15.pendingDiveTurn = turnId
+		setNote("janela aberta turno " .. tostring(turnId))
+		tryFireDive(turnId)
+	end
+
+	local function pollDiveReady()
+		if G15.pendingDiveTurn == nil then return end
+		tryFireDive(G15.pendingDiveTurn)
+	end
+
+	local function doAutoDefense()
+		local turnId = G15.turnId
+		if turnId == nil then return end
+		if G15.resolved then return end
+
+		local flight = Match.flight()
+		if flight == nil then
+			local home = Pitch.keeperHome(G15.spot or Match.spot())
+			sendKeeperAim(turnId, home, CfgKeeper.Drag.StartY)
+			return
+		end
+
+		local crossing = flight.crossing
+		if crossing ~= nil then
+			sendKeeperAim(turnId, crossing.x, crossing.y)
+		end
+
+		pollDiveReady()
+	end
+
+	--───────────────────────── ESP: TRAJETORIA ─────────────────────────
+	local TRAJ_SEGMENTS = 24
+	local TRAJ_COLOR = Color3.fromRGB(255, 45, 210) -- magenta forte
+	local BALL_COLOR = Color3.fromRGB(255, 245, 60) -- amarelo
+	local TRAJ_THICK = 4
+
+	local function buildEsp()
+		if G15.espgui ~= nil then return end
+		local gui = Instance.new("ScreenGui")
+		gui.Name = "NyxG15_ESP"
+		gui.ResetOnSpawn = false
+		gui.IgnoreGuiInset = true
+		pcall(function() gui.DisplayOrder = 999 end)
+		pcall(function() gui.ZIndexBehavior = Enum.ZIndexBehavior.Sibling end)
+		local ok, h = pcall(function() return gethui and gethui() end)
+		if ok and h then
+			local okP = pcall(function() gui.Parent = h end)
+			if not okP then gui.Parent = LocalPlayer:WaitForChild("PlayerGui") end
+		else
+			local okC, cg = pcall(function() return game:GetService("CoreGui") end)
+			if okC and cg then
+				local okP = pcall(function() gui.Parent = cg end)
+				if not okP then gui.Parent = LocalPlayer:WaitForChild("PlayerGui") end
+			else
+				gui.Parent = LocalPlayer:WaitForChild("PlayerGui")
+			end
+		end
+		G15.espgui = gui
+		G15.trajFrames = {}
+		for i = 1, TRAJ_SEGMENTS do
+			local seg = Instance.new("Frame")
+			seg.Name = "Seg" .. i
+			seg.BorderSizePixel = 0
+			seg.BackgroundColor3 = TRAJ_COLOR
+			seg.AnchorPoint = Vector2.new(0.5, 0.5)
+			seg.Visible = false
+			seg.Parent = gui
+			G15.trajFrames[i] = seg
+		end
+		local dot = Instance.new("Frame")
+		dot.Name = "BallDot"
+		dot.Size = UDim2.fromOffset(20, 20)
+		dot.AnchorPoint = Vector2.new(0.5, 0.5)
+		dot.BackgroundColor3 = BALL_COLOR
+		dot.BorderSizePixel = 0
+		dot.Visible = false
+		dot.Parent = gui
+		local corner = Instance.new("UICorner")
+		corner.CornerRadius = UDim.new(1, 0)
+		corner.Parent = dot
+		G15.ballDot = dot
+	end
+
+	local function hideTraj()
+		if G15.espgui == nil then return end
+		for _, f in ipairs(G15.trajFrames) do
+			if f ~= nil then f.Visible = false end
+		end
+		if G15.ballDot ~= nil then G15.ballDot.Visible = false end
+	end
+
+	local function drawSegment(frame, a, b)
+		if a == nil or b == nil then
+			frame.Visible = false
+			return
+		end
+		local mid = (a + b) / 2
+		local delta = b - a
+		local len = delta.Magnitude
+		if len < 0.5 then
+			frame.Visible = false
+			return
+		end
+		frame.Visible = true
+		frame.Size = UDim2.fromOffset(math.max(len, 1), TRAJ_THICK)
+		frame.Position = UDim2.fromOffset(mid.X, mid.Y)
+		frame.Rotation = math.deg(math.atan2(delta.Y, delta.X))
+	end
+
+	local function updateTrajectory()
+		if G15.espgui == nil then buildEsp() end
+		if G15.espgui == nil then return end
+		if not (Config.G15Traj and Config.G15Traj.Enabled == true) then
 			hideTraj()
 			return
 		end
-		local g = trajObjs()
-		if not g then return end
-		local color = Color3.fromRGB(80, 220, 255)
-		if T and T.role == "keeper" then color = Color3.fromRGB(255, 150, 40) end
-		local frames = sim.frames
-		local n = #frames
-		local N = 28
-		local step = math.max(1, math.floor(n / N))
-		local prev = nil
-		local used = 0
-		for i = 1, n, step do
-			local p = frames[i]
-			if typeof(p) == "Vector3" then
-				local sp, okS = worldToScreen(p, false)
-				if okS and sp then
-					if prev then
-						used = used + 1
-						local ln = g.lines[used]
-						if ln then
-							ln.From = toDraw(prev)
-							ln.To = toDraw(sp)
-							ln.Color = color
-							ln.Visible = true
-						end
-						if used >= #g.lines then break end
-					end
-					prev = sp
-				else
-					prev = nil
-				end
-			else
-				prev = nil
+		local frames = Match.shotFrames()
+		if frames == nil or #frames < 2 then
+			hideTraj()
+			return
+		end
+		local hz = CfgBall.TrackHz
+		local dur = Track.duration(frames, hz)
+		if dur <= 0 then
+			hideTraj()
+			return
+		end
+		local cam = Workspace.CurrentCamera
+		if cam == nil then
+			hideTraj()
+			return
+		end
+
+		local prevScreen = nil
+		local lastOnScreen = nil
+		for i = 0, TRAJ_SEGMENTS do
+			local t = (i / TRAJ_SEGMENTS) * dur
+			local pos = Track.sample(frames, hz, t)
+			local world = Pitch.toWorld(pos)
+			local screen, onScreen = cam:WorldToViewportPoint(world)
+			local flat = onScreen and Vector2.new(screen.X, screen.Y) or nil
+			if i > 0 then
+				drawSegment(G15.trajFrames[i], prevScreen, flat)
 			end
+			if flat ~= nil then
+				lastOnScreen = flat
+			end
+			prevScreen = flat
 		end
-		for i = used + 1, #g.lines do
-			if g.lines[i] then g.lines[i].Visible = false end
+
+		if lastOnScreen ~= nil then
+			G15.ballDot.Visible = true
+			G15.ballDot.Position = UDim2.fromOffset(lastOnScreen.X, lastOnScreen.Y)
+		elseif G15.ballDot ~= nil then
+			G15.ballDot.Visible = false
 		end
-		local cross = sim.crossing
-		if g.mark then
-			if cfg.Mark ~= false and type(cross) == "table" and type(cross.x) == "number" and type(cross.y) == "number" then
-				local sp, okS = worldToScreen(Vector3.new(cross.x, cross.y, 0), false)
-				if okS and sp then
-					g.mark.Position = toDraw(sp)
-					g.mark.Color = Color3.fromRGB(255, 235, 90)
-					g.mark.Visible = true
-				else
-					g.mark.Visible = false
-				end
-			else
-				g.mark.Visible = false
+	end
+
+	--───────────────────────── AUTO CURVA (manual) ─────────────────────
+	-- hook no ShotRequest.FireServer: todo chute MANUAL e decodificado,
+	-- re-sintetizado com pickShotTarget (curva e forca maximas) e re-encodado
+	local hasHookSupport = (typeof(hookfunction) == "function") or (typeof(replaceclosure) == "function")
+	local originalFireServer
+	local hookedFireServer
+
+	hookedFireServer = function(self, buf, ...)
+		if G15.inAutoShot or self ~= remShot or not (Config.G15Shot and Config.G15Shot.AutoCurve == true) then
+			return originalFireServer(self, buf, ...)
+		end
+		local okDec, payload = pcall(KickTypes.decodeShot, buf)
+		if not okDec or type(payload) ~= "table" then
+			return originalFireServer(self, buf, ...)
+		end
+		local target, curl, power = pickShotTarget()
+		local okSp, spot = pcall(function() return G15.spot or Match.spot() end)
+		if not okSp then spot = G15.spot end
+		local okSynth, swipe = pcall(Swipe.synthesize, target, curl, power, {
+			mode   = payload.mode,
+			aspect = payload.aspect,
+			spot   = spot,
+			lens   = currentLens(),
+		})
+		if not okSynth or swipe == nil or swipe.points == nil then
+			return originalFireServer(self, buf, ...)
+		end
+		payload.points = swipe.points
+		payload.durMs  = swipe.durMs
+		local okEnc, newBuf = pcall(KickTypes.encodeShot, payload)
+		if not okEnc or newBuf == nil then
+			return originalFireServer(self, buf, ...)
+		end
+		setNote(string.format("auto curva no chute manual (curva %.0f%% pwr %.0f%%)", curl * 100, power * 100))
+		return originalFireServer(self, newBuf, ...)
+	end
+
+	local function installAutoCurveHook()
+		if not hasHookSupport then return end
+		local okO, orig = pcall(function() return remShot.FireServer end)
+		if not okO or orig == nil then return end
+		originalFireServer = orig
+		-- hookfunction(orig, hook) troca o codigo do orig e devolve a copia
+		-- restaurada (o original de verdade): guarda ela no upvalue pra o
+		-- hook chamar originalFireServer sem recursar
+		if typeof(hookfunction) == "function" then
+			local okH, restored = pcall(hookfunction, orig, hookedFireServer)
+			if okH then
+				if type(restored) == "function" then originalFireServer = restored end
+				G15.hookOn = true
+			end
+		elseif typeof(replaceclosure) == "function" then
+			local okH, restored = pcall(replaceclosure, orig, hookedFireServer)
+			if okH then
+				if type(restored) == "function" then originalFireServer = restored end
+				G15.hookOn = true
 			end
 		end
 	end
@@ -11809,13 +11805,18 @@ end)()
 	--───────────────────────── LOOP ────────────────────────────────────
 	function G15.onFrame()
 		if G15.dead then return end
-		local okT, srvNow = pcall(function() return workspace:GetServerTimeNow() end)
-		if not okT or type(srvNow) ~= "number" then srvNow = os.clock() end
-		local ok1 = pcall(stepShot, srvNow)
-		local ok2 = pcall(tryDefend)
-		pcall(drawTraj)
-		if not ok1 then G15.note = "chute: erro" end
-		if not ok2 then G15.note = "defesa: erro" end
+		local okM, inMatch = pcall(Match.inMatch)
+		if not (okM and inMatch) then
+			hideTraj()
+			return
+		end
+		local ok, err = pcall(function()
+			if Config.G15Shot and Config.G15Shot.Enabled == true then doAutoShot() end
+			if Config.G15Defense and Config.G15Defense.Enabled == true then doAutoDefense() end
+		end)
+		if not ok then setNote("erro no loop: " .. tostring(err)) end
+		local okT = pcall(updateTrajectory)
+		if not okT then hideTraj() end
 	end
 
 	function G15.shutdown()
@@ -11824,20 +11825,416 @@ end)()
 			pcall(function() G15.conns[i]:Disconnect() end)
 		end
 		G15.conns = {}
-		local g = G15.traj
-		if g then
-			for i = 1, #g.lines do
-				if g.lines[i] then pcall(function() g.lines[i]:Remove() end) end
-			end
-			if g.mark then pcall(function() g.mark:Remove() end) end
+		if G15.espgui ~= nil then
+			pcall(function() G15.espgui:Destroy() end)
 		end
-		G15.traj = nil
-		G15.simShot = nil
-		G15.turn = nil
+		G15.espgui = nil
+		G15.trajFrames = {}
+		G15.ballDot = nil
+		if G15.hookOn and originalFireServer ~= nil then
+			pcall(function()
+				if typeof(hookfunction) == "function" then
+					hookfunction(remShot.FireServer, originalFireServer)
+				else
+					replaceclosure(remShot.FireServer, originalFireServer)
+				end
+			end)
+			G15.hookOn = false
+		end
+		G15.turnId = nil
+		G15.spot = nil
+		G15.pendingDiveTurn = nil
+	end
+
+	--───────────────────────── BOOT ────────────────────────────────────
+	buildEsp()
+	local function addConn(sig, fn)
+		if sig == nil then return end
+		local ok, c = pcall(function() return sig:Connect(fn) end)
+		if ok and c then G15.conns[#G15.conns + 1] = c end
+	end
+	addConn(Match.TurnBegan, function(turnId, role, spot)
+		local ok, err = pcall(onTurn, turnId, role, spot)
+		if not ok then setNote("turno: erro") end
+	end)
+	addConn(Match.Resolved, function(header)
+		local ok, err = pcall(onResolved, header)
+		if not ok then G15.resolved = true end
+	end)
+	addConn(Match.WindowOpened, function(turnId)
+		local ok, err = pcall(onWindowOpened, turnId)
+		if not ok then setNote("janela: erro") end
+	end)
+	installAutoCurveHook()
+end)()
+
+--══════════════════════════════════════════════════════════════════════
+-- JOGO 16 (placeId 136372246050123, STICK BATTLES): auto kill, auto eat
+--   (EatHeads) e hitbox expander (reach no golpe).
+--   Dump (placeVersion 1007) / Knit: o cliente do jogo so conversa com o
+--   WeaponManager do server por RF.UseAbility / RF.EatHeads (sem args; a
+--   tecla E e o botao EatHeads chamam EatHeads()) e escuta RE.ToolActivated
+--   (args: duracao, "ToolHit"/"Ability") / RE.PlayerKilled /
+--   RE.EffectReplicator. Nao existe remote de hit no cliente: o ataque e o
+--   proprio Tool do jogo (tag "Weapon", tag "HasAbility"); clicar ativa o
+--   Tool.Activated, que o engine replica pro server (o server valida o
+--   acerto pelo contato/direcao do stick).
+--   Auto kill: pega o Tool com tag Weapon (equipado ou no Backpack e
+--     equips com Humanoid:EquipTool), escolhe o player vivo mais perto
+--     (ignora Invicible e morto), encara o alvo (HumanoidRootPart.CFrame
+--     lookAt, replica), segue com Humanoid:MoveTo e chama tool:Activate()
+--     no intervalo (respeita tool.Enabled, CanAttack e o cooldown que o
+--     server manda em RE.ToolActivated).
+--   Auto eat: invoca RF.EatHeads no intervalo em task.spawn com lock.
+--   Hitbox expander especifico: o acerto e do server pelo contato do
+--     stick/corpo, entao o expander e o reach: no golpe do auto kill, com
+--     alvo entre ~3 e Hit.Reach studs, o personagem e posicionado encostado
+--     no alvo (2.2 studs, encarando) antes do tool:Activate() — o alcance
+--     efetivo do stab vira o slider.
+--   Sem aim/ESP generico do hub (onFrame retorna cedo pro G16).
+--══════════════════════════════════════════════════════════════════════
+;(function()
+	if not NYX_IS_G16 then return end
+
+	local G16 = {
+		dead = false,
+		conns = {},
+		target = nil,
+		note = "",
+		nAtk = 0,
+		nEat = 0,
+		nReach = 0,
+		cd = nil,
+		lastAtk = 0,
+		lastMove = 0,
+		eatBusy = false,
+		eatStarted = 0,
+		lastEatTry = 0,
+		rfEat = nil,
+		reTool = nil,
+		wm = nil,
+	}
+	_G.__NyxG16 = G16
+
+	local function fixCfg()
+		local k = Config.G16Kill
+		if type(k) ~= "table" then k = {}; Config.G16Kill = k end
+		if type(k.Enabled) ~= "boolean" then k.Enabled = false end
+		if type(k.Range) ~= "number" then k.Range = 60 end
+		if type(k.Delay) ~= "number" then k.Delay = 0.2 end
+		if type(k.Chase) ~= "boolean" then k.Chase = true end
+		if type(k.Face) ~= "boolean" then k.Face = true end
+		local e = Config.G16Eat
+		if type(e) ~= "table" then e = {}; Config.G16Eat = e end
+		if type(e.Enabled) ~= "boolean" then e.Enabled = false end
+		if type(e.Delay) ~= "number" then e.Delay = 0.5 end
+		local h = Config.G16Hit
+		if type(h) ~= "table" then h = {}; Config.G16Hit = h end
+		if type(h.Enabled) ~= "boolean" then h.Enabled = false end
+		if type(h.Reach) ~= "number" then h.Reach = 14 end
+	end
+	fixCfg()
+
+	local RS = game:GetService("ReplicatedStorage")
+
+	-- ── remotes do WeaponManager (Knit) ──
+	local function findKnitWmFolder()
+		local lib = RS:FindFirstChild("Library")
+		if lib == nil then return nil end
+		local knit = lib:FindFirstChild("Knit")
+		if knit == nil then return nil end
+		local inner = knit:FindFirstChild("Knit")
+		local holder = inner or knit
+		local services = holder:FindFirstChild("Services") or knit:FindFirstChild("Services")
+		if services == nil then return nil end
+		return services:FindFirstChild("WeaponManager")
+	end
+
+	local function resolveRemotes()
+		if G16.rfEat ~= nil then return true end
+		local wm = findKnitWmFolder()
+		if wm == nil then return false end
+		local rf = wm:FindFirstChild("RF")
+		local re = wm:FindFirstChild("RE")
+		if rf == nil then return false end
+		local eat = rf:FindFirstChild("EatHeads")
+		if eat == nil then return false end
+		G16.rfEat = eat
+		G16.reTool = (re ~= nil) and re:FindFirstChild("ToolActivated") or nil
+		if G16.reTool ~= nil and G16.toolConn == nil then
+			local ok, c = pcall(function()
+				return G16.reTool.OnClientEvent:Connect(function(a1, a2)
+					if a2 == "ToolHit" and type(a1) == "number" then
+						G16.cd = a1
+					end
+				end)
+			end)
+			if ok and c then
+				G16.toolConn = c
+				G16.conns[#G16.conns + 1] = c
+			end
+		end
+		return true
+	end
+	resolveRemotes()
+
+	local function getKnitWm()
+		if G16.wm ~= nil then return G16.wm end
+		local ok, lib = pcall(function() return require(RS:WaitForChild("Library", 5)) end)
+		if ok and type(lib) == "table" and type(lib.Knit) == "table" then
+			local ok2, wm = pcall(function() return lib.Knit:GetService("WeaponManager") end)
+			if ok2 and type(wm) == "table" and type(wm.EatHeads) == "function" then
+				G16.wm = wm
+				return wm
+			end
+		end
+		return nil
+	end
+
+	-- ── personagem / alvo ──
+	local function charOf(plr)
+		local ok, ch = pcall(function() return plr.Character end)
+		if ok then return ch end
+		return nil
+	end
+
+	local function aliveHum(char)
+		if char == nil then return nil end
+		local hum = char:FindFirstChildOfClass("Humanoid")
+		if hum == nil or hum.Health <= 0 then return nil end
+		return hum
+	end
+
+	local function rootOf(char)
+		if char == nil then return nil end
+		return char:FindFirstChild("HumanoidRootPart") or char:FindFirstChild("Torso")
+	end
+
+	local function isWeapon(t)
+		local ok, tag = pcall(function() return t:HasTag("Weapon") end)
+		return ok and tag
+	end
+
+	local function equippedWeapon(char)
+		if char == nil then return nil end
+		local ok, list = pcall(function() return char:GetChildren() end)
+		if not ok then return nil end
+		for i = 1, #list do
+			local t = list[i]
+			if t:IsA("Tool") and isWeapon(t) then return t end
+		end
+		return nil
+	end
+
+	local function ensureWeapon(char, hum)
+		local t = equippedWeapon(char)
+		if t ~= nil then return t end
+		local bp = LocalPlayer:FindFirstChildOfClass("Backpack")
+		if bp == nil then return nil end
+		local pick = nil
+		local fallback = nil
+		local ok, list = pcall(function() return bp:GetChildren() end)
+		if ok then
+			for i = 1, #list do
+				local c = list[i]
+				if c:IsA("Tool") then
+					if isWeapon(c) then
+						pick = c
+						break
+					end
+					if fallback == nil then fallback = c end
+				end
+			end
+		end
+		if pick == nil then pick = fallback end
+		if pick == nil then return nil end
+		pcall(function() hum:EquipTool(pick) end)
+		return equippedWeapon(char) or pick
+	end
+
+	local function findTarget(myRoot, range)
+		local myPos = myRoot.Position
+		local best, bestD = nil, range
+		local okL, players = pcall(function() return Players:GetPlayers() end)
+		if not okL then return nil end
+		for i = 1, #players do
+			local plr = players[i]
+			if plr ~= LocalPlayer then
+				local ch = charOf(plr)
+				local hum = aliveHum(ch)
+				local root = rootOf(ch)
+				if hum ~= nil and root ~= nil then
+					local okInv, inv = pcall(function() return ch:GetAttribute("Invicible") end)
+					if not (okInv and inv == true) then
+						local d = (root.Position - myPos).Magnitude
+						if d <= bestD then
+							bestD = d
+							best = { plr = plr, char = ch, hum = hum, root = root, dist = d }
+						end
+					end
+				end
+			end
+		end
+		return best
+	end
+
+	local function facePoint(myRoot, pos)
+		local p = myRoot.Position
+		local flat = Vector3.new(pos.X, p.Y, pos.Z)
+		if (flat - p).Magnitude < 0.05 then return false end
+		myRoot.CFrame = CFrame.lookAt(p, flat)
+		return true
+	end
+
+	-- reach no golpe: encosta o personagem no alvo antes do Activate
+	local function reachTo(myRoot, tgtRoot, reach)
+		local p = myRoot.Position
+		local tp = tgtRoot.Position
+		local flat = Vector3.new(tp.X - p.X, 0, tp.Z - p.Z)
+		local d = flat.Magnitude
+		if d <= 3.2 or d > reach then return false end
+		local dir = flat / d
+		local dest = Vector3.new(tp.X - dir.X * 2.2, p.Y, tp.Z - dir.Z * 2.2)
+		myRoot.CFrame = CFrame.lookAt(dest, Vector3.new(tp.X, p.Y, tp.Z))
+		return true
+	end
+
+	-- ── auto kill ──
+	local function stepKill(now)
+		local cfgK = Config.G16Kill
+		if cfgK == nil or cfgK.Enabled ~= true then
+			G16.target = nil
+			return
+		end
+		local ch = charOf(LocalPlayer)
+		local hum = aliveHum(ch)
+		local myRoot = rootOf(ch)
+		if hum == nil or myRoot == nil then
+			G16.target = nil
+			return
+		end
+
+		local range = math.clamp(tonumber(cfgK.Range) or 60, 3, 300)
+		local tgt = findTarget(myRoot, range)
+		G16.target = tgt
+		if tgt == nil then return end
+
+		local tool = ensureWeapon(ch, hum)
+		if tool == nil then
+			G16.note = "sem stick (Tool) no character/Backpack"
+			return
+		end
+
+		local myPos = myRoot.Position
+		local tp = tgt.root.Position
+		local flat = Vector3.new(tp.X - myPos.X, 0, tp.Z - myPos.Z)
+		local dist = flat.Magnitude
+
+		-- segue o alvo
+		if cfgK.Chase ~= false and dist > 4.5 and now - G16.lastMove >= 0.1 then
+			G16.lastMove = now
+			pcall(function() hum:MoveTo(tp) end)
+		end
+
+		-- encara o alvo
+		if cfgK.Face ~= false and dist > 0.05 then
+			facePoint(myRoot, tp)
+		end
+
+		-- ataca no ritmo (tool.Enabled false / CanAttack false = cooldown do jogo)
+		local okCA, canAttack = pcall(function() return ch:GetAttribute("CanAttack") end)
+		if okCA and canAttack == false then return end
+		if tool.Enabled == false then return end
+		local wait = math.max(tonumber(cfgK.Delay) or 0.2, tonumber(G16.cd) or 0)
+		if now - G16.lastAtk < wait then return end
+		G16.lastAtk = now
+
+		-- hitbox expander (reach): encosta antes de ativar
+		if Config.G16Hit ~= nil and Config.G16Hit.Enabled == true then
+			local reach = math.clamp(tonumber(Config.G16Hit.Reach) or 14, 3, 40)
+			local okW, warped = pcall(reachTo, myRoot, tgt.root, reach)
+			if okW and warped then
+				G16.nReach = G16.nReach + 1
+				facePoint(myRoot, tgt.root.Position)
+			end
+		end
+
+		local okA = pcall(function() tool:Activate() end)
+		if okA then
+			G16.nAtk = G16.nAtk + 1
+			G16.note = string.format("alvo %s (%.0f st)", tgt.plr.Name, dist)
+		else
+			G16.note = "Activate falhou"
+		end
+	end
+
+	-- ── auto eat (EatHeads) ──
+	local function stepEat(now)
+		local cfgE = Config.G16Eat
+		if cfgE == nil or cfgE.Enabled ~= true then return end
+		if G16.eatBusy then
+			if now - G16.eatStarted < 2.5 then return end
+			G16.eatBusy = false
+		end
+		local interval = math.clamp(tonumber(cfgE.Delay) or 0.5, 0.05, 5)
+		if now - G16.lastEatTry < interval then return end
+		G16.lastEatTry = now
+
+		local rf = G16.rfEat
+		if rf == nil then
+			if not resolveRemotes() then
+				G16.note = "EatHeads: remote nao encontrado"
+				return
+			end
+			rf = G16.rfEat
+		end
+		if rf == nil then return end
+
+		G16.eatBusy = true
+		G16.eatStarted = now
+		task.spawn(function()
+			local ok, res = pcall(function() return rf:InvokeServer() end)
+			G16.eatBusy = false
+			if ok then
+				G16.nEat = G16.nEat + 1
+				G16.note = string.format("EatHeads chamado #%d (%s)", G16.nEat, tostring(res))
+			else
+				G16.note = "EatHeads: erro no InvokeServer"
+			end
+		end)
+	end
+
+	function G16.onFrame()
+		if G16.dead then return end
+		local now = os.clock()
+		local ok1 = pcall(stepKill, now)
+		if not ok1 then G16.note = "auto kill: erro" end
+		local ok2 = pcall(stepEat, now)
+		if not ok2 then G16.note = "auto eat: erro" end
+	end
+
+	function G16.shutdown()
+		G16.dead = true
+		for i = 1, #G16.conns do
+			pcall(function() G16.conns[i]:Disconnect() end)
+		end
+		G16.conns = {}
+		G16.toolConn = nil
+		G16.target = nil
+		G16.rfEat = nil
+		G16.reTool = nil
+		G16.wm = nil
+		G16.eatBusy = false
 	end
 end)()
 
 local function onFrame()
+	if NYX_IS_G16 then
+		-- jogo 16 (Stick Battles): auto kill/auto eat/hitbox rodam no tick do _G.__NyxG16
+		local g16 = rawget(_G, "__NyxG16")
+		if g16 then pcall(g16.onFrame) end
+		return
+	end
 	if NYX_IS_G15 then
 		-- jogo 15: auto chute/defesa e ESP da trajetoria rodam no tick do _G.__NyxG15
 		local g15 = rawget(_G, "__NyxG15")
@@ -11977,7 +12374,7 @@ if IS_G12 then pcall(function()
 	if g and g.ensure then g.ensure() end
 end) end
 local hookedOk = false
-if not IS_G7 and not NYX_IS_G10 and not NYX_IS_G11 and not NYX_IS_G13 and not NYX_IS_G14 and not NYX_IS_G15 and hookmetamethod and getnamecallmethod and ((IS_G2 and Workspace.Spherecast) or Workspace.Raycast or IS_G9) then
+if not IS_G7 and not NYX_IS_G10 and not NYX_IS_G11 and not NYX_IS_G13 and not NYX_IS_G14 and not NYX_IS_G15 and not NYX_IS_G16 and hookmetamethod and getnamecallmethod and ((IS_G2 and Workspace.Spherecast) or Workspace.Raycast or IS_G9) then
 	pcall(function()
 		local oldName
 		oldName = hookmetamethod(game, "__namecall", function(self, ...)
@@ -12244,7 +12641,7 @@ if not IS_G7 and not NYX_IS_G10 and not NYX_IS_G11 and not NYX_IS_G13 and not NY
 		hookedOk = true
 	end)
 end
-if not IS_G7 and not IS_G8 and not NYX_IS_G10 and not NYX_IS_G11 and not NYX_IS_G13 and not NYX_IS_G14 and not NYX_IS_G15 and not hookedOk and hookfunction and ((IS_G2 and Workspace.Spherecast) or Workspace.Raycast) then
+if not IS_G7 and not IS_G8 and not NYX_IS_G10 and not NYX_IS_G11 and not NYX_IS_G13 and not NYX_IS_G14 and not NYX_IS_G15 and not NYX_IS_G16 and not hookedOk and hookfunction and ((IS_G2 and Workspace.Spherecast) or Workspace.Raycast) then
 	pcall(function()
 		if IS_G9 then
 			if G9.remoteThrow then
@@ -12640,6 +13037,10 @@ local function closeUI()
 	if NYX_IS_G15 then
 		local g15 = rawget(_G, "__NyxG15")
 		if g15 and g15.shutdown then pcall(g15.shutdown) end
+	end
+	if NYX_IS_G16 then
+		local g16 = rawget(_G, "__NyxG16")
+		if g16 and g16.shutdown then pcall(g16.shutdown) end
 	end
 	if g3FireBtnConn then pcall(function() g3FireBtnConn:Disconnect() end) end
 	if g3MouseConn then pcall(function() g3MouseConn:Disconnect() end) end
@@ -13423,7 +13824,7 @@ end)
 -- os ~200 locals do chunk principal; no G7 (Make Anything), G8 (luta +
 -- craft) e G9 (adagas) não cria nada.
 ;(function()
-if IS_G7 or IS_G8 or IS_G9 or NYX_IS_G10 or NYX_IS_G11 or NYX_IS_G12 or NYX_IS_G13 or NYX_IS_G14 or NYX_IS_G15 then return end
+if IS_G7 or IS_G8 or IS_G9 or NYX_IS_G10 or NYX_IS_G11 or NYX_IS_G12 or NYX_IS_G13 or NYX_IS_G14 or NYX_IS_G15 or NYX_IS_G16 then return end
 
 local PageAimbot = newTab("Aimbot", "Aimbot")
 local PageESP    = newTab("ESP", "ESP")
@@ -15079,8 +15480,9 @@ end)()
 	end)
 end)()
 
--- Jogo 15 (placeId 90239676899561): aba Futebol — auto chute com curva
--- e forca, auto defesa do goleiro e ESP da trajetoria (BallSim).
+-- Jogo 15 (placeId 90239676899561): aba Futebol — porte do KeeperDuel_RS
+-- v11: auto chute (curva e forca maximas), auto defesa do goleiro, ESP da
+-- trajetoria (Track/Pitch do jogo) e auto curva no chute manual.
 ;(function()
 	if not NYX_IS_G15 then return end
 
@@ -15102,45 +15504,25 @@ end)()
 		})
 	end
 
-	section(PageFut2, "Auto chute (com curva e forca)")
+	section(PageFut2, "Auto chute (curva + forca maximas)")
 
 	toggle(PageFut2, "Auto chute", Config.G15Shot.Enabled == true, function(v)
 		Config.G15Shot.Enabled = v
 	end)
 
-	toggle(PageFut2, "Curva no chute", Config.G15Shot.Curve ~= false, function(v)
-		Config.G15Shot.Curve = v
+	toggle(PageFut2, "Auto curva no chute manual", Config.G15Shot.AutoCurve ~= false, function(v)
+		Config.G15Shot.AutoCurve = v
 	end)
 
-	slider(PageFut2, "Curva", 0, 100, 5, math.clamp(tonumber(Config.G15Shot.CurveAmount) or 85, 0, 100), " %", function(v)
-		Config.G15Shot.CurveAmount = v
-	end)
-
-	slider(PageFut2, "Forca do chute", 50, 100, 5, math.clamp(tonumber(Config.G15Shot.Power) or 100, 50, 100), " %", function(v)
-		Config.G15Shot.Power = v
-	end)
-
-	slider(PageFut2, "Atraso do chute", 0, 2, 0.1, math.clamp(tonumber(Config.G15Shot.Delay) or 0.6, 0, 2), " s", function(v)
-		Config.G15Shot.Delay = v
-	end)
-
-	toggle(PageFut2, "Proximo alvo se o server rejeitar", Config.G15Shot.Retry ~= false, function(v)
-		Config.G15Shot.Retry = v
-	end)
-
-	hint("Monta o swipe com o proprio Swipe.synthesize do jogo (mira no canto mais longe do goleiro, curva e forca cheias), valida no pipeline do servidor (decodeShot -> ctxFromShot -> analyze -> BallSim.simulate = gol) e manda ShotRequest com o buffer de 116 bytes. Se o server rejeitar, tenta o proximo alvo ate o deadline do turno.", 62)
+	hint("Igual ao KeeperDuel_RS v11: dispara quando Match.isReady() no teu turno de chute (Swipe.synthesize no canto alternado, margem 0.45 do poste, altura 0.25..0.55, curva e forca 1.0) e manda ShotRequest com encodeShot. Auto curva reescreve o teu chute manual pelo hook do ShotRequest.FireServer com a mesma mira/curva maxima.", 56)
 
 	section(PageFut2, "Auto defesa (goleiro)")
 
-	toggle(PageFut2, "Auto defesa (goleiro)", Config.G15Defense.Enabled == true, function(v)
+	toggle(PageFut2, "Auto defesa", Config.G15Defense.Enabled == true, function(v)
 		Config.G15Defense.Enabled = v
 	end)
 
-	slider(PageFut2, "Antecedencia da defesa", 0, 20, 1, math.clamp(math.floor((tonumber(Config.G15Defense.Lead) or 6) + 0.5), 0, 20), " cs", function(v)
-		Config.G15Defense.Lead = v
-	end)
-
-	hint("Quando sai o voo (MatchState flight), simula a bola no BallSim e calcula o ponto onde ela cruza o plano do gol. Escolhe o alvo com KeeperReach.clampTarget/classify e manda DiveRequest com tk = tCross - viagem - lead (encodeDive, 18 bytes).", 46)
+	hint("No Match.WindowOpened abre a janela e tenta a cada frame ate Match.flight() ter crossing/tCross/kickAt; manda KeeperAim continuo (~60Hz, com rampa SpeedX/SpeedY) e DiveRequest com tk = tCross - (agora - kickAt) e diveKind do CfgKeeper.Classify.", 46)
 
 	section(PageFut2, "ESP trajetoria da bola")
 
@@ -15148,11 +15530,7 @@ end)()
 		Config.G15Traj.Enabled = v
 	end)
 
-	toggle(PageFut2, "Marcador do cruzamento", Config.G15Traj.Mark ~= false, function(v)
-		Config.G15Traj.Mark = v
-	end)
-
-	hint("Desenha a trajetoria prevista da bola (BallSim.simulate: frames do voo real ou do teu chute validado) e o ponto onde ela cruza o plano do gol. Azul = teu chute, laranja = chute do adversario.", 34)
+	hint("Usa Match.shotFrames() + Track.sample + Pitch.toWorld (a mesma trajetoria que o jogo simula) em linhas de 4px magenta com bolinha amarela no fim. ScreenGui proprio acima da UI — nao usa Drawing/toDraw, entao nao desloca com o cutout.", 46)
 
 	local status = new("TextLabel", {
 		Parent           = PageFut2,
@@ -15172,14 +15550,114 @@ end)()
 			local g = rawget(_G, "__NyxG15")
 			local txt = ""
 			if g then
-				local T = g.turn
-				if T then
-					txt = string.format("turno %s | %s | chutes %d | dives %d | defesas %d",
-						tostring(T.turnId or "-"), tostring(T.role or "-"), g.nShots or 0, g.nDives or 0, g.nSaves or 0)
+				txt = string.format("turno %s | %s | chutes %d | dives %d",
+					tostring(g.turnId or "-"), tostring(g.role or "-"), g.nShots or 0, g.nDives or 0)
+				if g.hookOn then
+					txt = txt .. " | hook ok"
 				else
-					txt = string.format("aguardando turno | chutes %d | dives %d | defesas %d",
-						g.nShots or 0, g.nDives or 0, g.nSaves or 0)
+					txt = txt .. " | SEM SUPORTE pro hook (auto curva manual)"
 				end
+				if g.note and g.note ~= "" then txt = txt .. " | " .. g.note end
+			end
+			if status.Text ~= txt then status.Text = txt end
+			task.wait(0.25)
+		end
+	end)
+end)()
+
+-- Jogo 16 (placeId 136372246050123, STICK BATTLES): aba Stick — auto kill,
+-- auto eat (EatHeads) e hitbox expander (reach no golpe).
+;(function()
+	if not NYX_IS_G16 then return end
+
+	local PageStick = newTab("Stick", "Stick")
+
+	local function hint(text, h)
+		return new("TextLabel", {
+			Parent           = PageStick,
+			BackgroundTransparency = 1,
+			Size             = UDim2.new(1, 0, 0, h or 40),
+			Text             = text,
+			Font             = FONT,
+			TextSize         = 11,
+			TextColor3       = T.muted,
+			TextXAlignment   = Enum.TextXAlignment.Left,
+			TextYAlignment   = Enum.TextYAlignment.Top,
+			TextWrapped      = true,
+			LayoutOrder      = nextOrder(PageStick),
+		})
+	end
+
+	section(PageStick, "Auto kill")
+
+	toggle(PageStick, "Auto kill (stick automatico)", Config.G16Kill.Enabled == true, function(v)
+		Config.G16Kill.Enabled = v
+	end)
+
+	slider(PageStick, "Alcance do alvo", 5, 300, 5, math.clamp(tonumber(Config.G16Kill.Range) or 60, 5, 300), " st", function(v)
+		Config.G16Kill.Range = v
+	end)
+
+	slider(PageStick, "Intervalo entre golpes", 0.05, 1.0, 0.05, math.clamp(tonumber(Config.G16Kill.Delay) or 0.2, 0.05, 1.0), " s", function(v)
+		Config.G16Kill.Delay = v
+	end)
+
+	toggle(PageStick, "Seguir o alvo (MoveTo)", Config.G16Kill.Chase ~= false, function(v)
+		Config.G16Kill.Chase = v
+	end)
+
+	toggle(PageStick, "Encarar o alvo", Config.G16Kill.Face ~= false, function(v)
+		Config.G16Kill.Face = v
+	end)
+
+	hint("Equipa o Tool com tag Weapon do character/Backpack, encara o player vivo mais perto (ignora Invicible e morto), segue com Humanoid:MoveTo e chama tool:Activate() no intervalo (respeita tool.Enabled, CanAttack e o cooldown que o server manda em RE.ToolActivated). O Tool.Activated e replicado pelo engine pro server, que valida o acerto.", 62)
+
+	section(PageStick, "Auto eat (EatHeads)")
+
+	toggle(PageStick, "Auto eat (E)", Config.G16Eat.Enabled == true, function(v)
+		Config.G16Eat.Enabled = v
+	end)
+
+	slider(PageStick, "Intervalo do eat", 0.1, 3.0, 0.1, math.clamp(tonumber(Config.G16Eat.Delay) or 0.5, 0.1, 3.0), " s", function(v)
+		Config.G16Eat.Delay = v
+	end)
+
+	hint("Invoca o RF WeaponManager.RF.EatHeads no intervalo (o mesmo do E / botao EatHeads). O server decide se come a cabeca mais perto.", 34)
+
+	section(PageStick, "Hitbox expander")
+
+	toggle(PageStick, "Hitbox expander (reach no golpe)", Config.G16Hit.Enabled == true, function(v)
+		Config.G16Hit.Enabled = v
+	end)
+
+	slider(PageStick, "Alcance do expander", 3, 40, 1, math.clamp(tonumber(Config.G16Hit.Reach) or 14, 3, 40), " st", function(v)
+		Config.G16Hit.Reach = v
+	end)
+
+	hint("O acerto e validado no server pelo contato do stick/corpo. No golpe do auto kill, se o alvo esta entre ~3 e o alcance do expander, o personagem e posicionado encostado nele (2.2 studs, encarando) antes do tool:Activate() — o alcance efetivo do stab vira o slider. Se o server te puxar de volta (anti-teleporte), abaixa o alcance.", 62)
+
+	local status = new("TextLabel", {
+		Parent           = PageStick,
+		BackgroundTransparency = 1,
+		Size             = UDim2.new(1, 0, 0, 32),
+		Text             = "",
+		Font             = FONT,
+		TextSize         = 11,
+		TextColor3       = T.muted,
+		TextXAlignment   = Enum.TextXAlignment.Left,
+		TextYAlignment   = Enum.TextYAlignment.Top,
+		TextWrapped      = true,
+		LayoutOrder      = nextOrder(PageStick),
+	})
+	task.spawn(function()
+		while status.Parent do
+			local g = rawget(_G, "__NyxG16")
+			local txt = ""
+			if g then
+				local t = g.target
+				local tn = (t ~= nil and t.plr ~= nil) and t.plr.Name or "-"
+				txt = string.format("alvo %s | golpes %d | eat %d | reach %d",
+					tostring(tn), g.nAtk or 0, g.nEat or 0, g.nReach or 0)
 				if g.note and g.note ~= "" then txt = txt .. " | " .. g.note end
 			end
 			if status.Text ~= txt then status.Text = txt end
