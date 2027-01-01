@@ -196,7 +196,23 @@ NYX_IS_G15 = game.PlaceId == 90239676899561
 -- Jogo 16: STICK BATTLES (placeId 136372246050123 / universe 7691800287):
 -- auto kill (Tool Activate), auto eat (WeaponManager RF.EatHeads) e
 -- hitbox expander (reach no golpe). Global pelo mesmo motivo do G10..G15.
+-- Alem dos ids, detecta pela arvore do Knit (WeaponManager com RF.EatHeads
+-- e RF.UseAbility), que so existe nesse jogo: se mudarem place/universe,
+-- nao quebra.
 NYX_IS_G16 = (game.PlaceId == 136372246050123) or (game.GameId == 7691800287)
+;(function()
+	if NYX_IS_G16 then return end
+	local okS, services = pcall(function()
+		local lib = game:GetService("ReplicatedStorage"):FindFirstChild("Library")
+		local knit = lib and lib:FindFirstChild("Knit")
+		local inner = knit and knit:FindFirstChild("Knit")
+		return inner and inner:FindFirstChild("Services")
+	end)
+	if not okS or not services then return end
+	local wm = services:FindFirstChild("WeaponManager")
+	local rf = wm and wm:FindFirstChild("RF")
+	NYX_IS_G16 = rf ~= nil and rf:FindFirstChild("EatHeads") ~= nil and rf:FindFirstChild("UseAbility") ~= nil
+end)()
 
 while not Camera do
 	task.wait(0.1)
