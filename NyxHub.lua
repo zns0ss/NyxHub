@@ -11895,16 +11895,18 @@ end)()
 --   proprio Tool do jogo (tag "Weapon", tag "HasAbility"); clicar ativa o
 --   Tool.Activated, que o engine replica pro server (o server valida o
 --   acerto pelo contato/direcao do stick).
---   Auto kill = kill aura por reach (SEM teleporte): pega o Tool com tag
---     Weapon (equipado ou no Backpack e equips com Humanoid:EquipTool),
---     procura o player vivo mais perto dentro do slider "Alcance do alvo"
---     (ignora Invicible e morto). Se nao tem ninguem nesse alcance, nao
---     faz nada (nada de Activate no vazio). Com alvo dentro do alcance:
---     so encara (CFrame lookAt local, nao muda posicao) e chama
---     tool:Activate() no intervalo, respeitando tool.Enabled, CanAttack e
---     o cooldown que o server manda em RE.ToolActivated.
---   Auto eat: invoca RF.EatHeads no intervalo em task.spawn com lock.
---   Hitbox expander (Config.G16Hit) ficou como compat de config.
+--   Auto kill = kill aura por reach (SEM teleporte, SEM slider): pega o
+--     Tool com tag Weapon (equipado ou no Backpack e equips com
+--     Humanoid:EquipTool), procura o player vivo mais perto dentro do
+--     alcance de melee que o server valida (KILL_RANGE = 6 studs, corpo a
+--     corpo com a direcao do stick; ignora Invicible e morto). Se nao tem
+--     ninguem nesse alcance, nao faz nada. Com alvo dentro: encara (CFrame
+--     lookAt local, nao muda posicao) e chama tool:Activate() o mais
+--     rapido possivel: so prende pelo tool.Enabled, CanAttack e pelo
+--     cooldown que o server manda em RE.ToolActivated (sem Delay).
+--   Auto eat: invoca RF.EatHeads o mais rapido que o lock deixa (sem
+--     intervalo) em task.spawn com lock e watchdog.
+--   Sem sliders na aba (Config.G16Kill/G16Eat/G16Hit ficam como compat).
 --   Sem aim/ESP generico do hub (onFrame retorna cedo pro G16).
 --══════════════════════════════════════════════════════════════════════
 ;(function()
@@ -11934,19 +11936,12 @@ end)()
 		local k = Config.G16Kill
 		if type(k) ~= "table" then k = {}; Config.G16Kill = k end
 		if type(k.Enabled) ~= "boolean" then k.Enabled = false end
-		if type(k.Range) ~= "number" then k.Range = 60 end
-		if type(k.Delay) ~= "number" then k.Delay = 0.2 end
-		if type(k.Chase) ~= "boolean" then k.Chase = true end
-		if type(k.Face) ~= "boolean" then k.Face = true end
 		local e = Config.G16Eat
 		if type(e) ~= "table" then e = {}; Config.G16Eat = e end
 		if type(e.Enabled) ~= "boolean" then e.Enabled = false end
-		if type(e.Delay) ~= "number" then e.Delay = 0.5 end
-		local h = Config.G16Hit
-		if type(h) ~= "table" then h = {}; Config.G16Hit = h end
-		if type(h.Enabled) ~= "boolean" then h.Enabled = false end
-		if type(h.Reach) ~= "number" then h.Reach = 14 end
 	end
+	-- alcance de melee que o server valida (corpo a corpo, direcao do stick)
+	local KILL_RANGE = 6
 	fixCfg()
 
 	local RS = game:GetService("ReplicatedStorage")
@@ -12115,8 +12110,7 @@ end)()
 			return
 		end
 
-		local range = math.clamp(tonumber(cfgK.Range) or 60, 3, 300)
-		local tgt = findTarget(myRoot, range)
+		local tgt = findTarget(myRoot, KILL_RANGE)
 		G16.target = tgt
 		if tgt == nil then
 			G16.note = ""
@@ -12134,16 +12128,17 @@ end)()
 		local flat = Vector3.new(tp.X - myPos.X, 0, tp.Z - myPos.Z)
 		local dist = flat.Magnitude
 
-		-- ataca no ritmo (tool.Enabled false / CanAttack false = cooldown do jogo)
+		-- o mais rapido possivel: so prende no swing do jogo (tool.Enabled /
+		-- CanAttack) e no cooldown que o server manda em RE.ToolActivated
 		local okCA, canAttack = pcall(function() return ch:GetAttribute("CanAttack") end)
 		if okCA and canAttack == false then return end
 		if tool.Enabled == false then return end
-		local wait = math.max(tonumber(cfgK.Delay) or 0.2, tonumber(G16.cd) or 0)
+		local wait = tonumber(G16.cd) or 0
 		if now - G16.lastAtk < wait then return end
 		G16.lastAtk = now
 
-		-- encara o alvo
-		if cfgK.Face ~= false and dist > 0.05 then
+		-- encara o alvo (nao muda a posicao)
+		if dist > 0.05 then
 			facePoint(myRoot, tp)
 		end
 
@@ -12164,8 +12159,6 @@ end)()
 			if now - G16.eatStarted < 2.5 then return end
 			G16.eatBusy = false
 		end
-		local interval = math.clamp(tonumber(cfgE.Delay) or 0.5, 0.05, 5)
-		if now - G16.lastEatTry < interval then return end
 		G16.lastEatTry = now
 
 		local rf = G16.rfEat
@@ -15554,7 +15547,8 @@ end)()
 end)()
 
 -- Jogo 16 (placeId 136372246050123, STICK BATTLES): aba Stick — kill aura
--- (auto kill no alcance), auto eat (EatHeads).
+-- (reach no melee que o server valida, sem teleporte e sem slider) e auto
+-- eat (EatHeads). Tudo no maximo: sem intervalo ajustavel.
 ;(function()
 	if not NYX_IS_G16 then return end
 
@@ -15582,19 +15576,7 @@ end)()
 		Config.G16Kill.Enabled = v
 	end)
 
-	slider(PageStick, "Alcance do alvo", 5, 300, 5, math.clamp(tonumber(Config.G16Kill.Range) or 60, 5, 300), " st", function(v)
-		Config.G16Kill.Range = v
-	end)
-
-	slider(PageStick, "Intervalo entre golpes", 0.05, 1.0, 0.05, math.clamp(tonumber(Config.G16Kill.Delay) or 0.2, 0.05, 1.0), " s", function(v)
-		Config.G16Kill.Delay = v
-	end)
-
-	toggle(PageStick, "Encarar o alvo", Config.G16Kill.Face ~= false, function(v)
-		Config.G16Kill.Face = v
-	end)
-
-	hint("Kill aura (reach, sem teleporte): equipa o Tool com tag Weapon do character/Backpack, pega o player vivo mais perto dentro do alcance (ignora Invicible e morto), encara o alvo e chama tool:Activate() no intervalo (respeita tool.Enabled, CanAttack e o cooldown do RE.ToolActivated).", 52)
+	hint("Kill aura (reach, sem teleporte): equipa o Tool com tag Weapon do character/Backpack, pega o player vivo mais perto dentro do melee que o server valida (ignora Invicible e morto), encara o alvo e chama tool:Activate() o mais rapido possivel (so respeita tool.Enabled, CanAttack e o cooldown do RE.ToolActivated). Fora do alcance: nada.", 64)
 
 	section(PageStick, "Auto eat (EatHeads)")
 
@@ -15602,11 +15584,7 @@ end)()
 		Config.G16Eat.Enabled = v
 	end)
 
-	slider(PageStick, "Intervalo do eat", 0.1, 3.0, 0.1, math.clamp(tonumber(Config.G16Eat.Delay) or 0.5, 0.1, 3.0), " s", function(v)
-		Config.G16Eat.Delay = v
-	end)
-
-	hint("Invoca o RF WeaponManager.RF.EatHeads no intervalo (o mesmo do E / botao EatHeads). O server decide se come a cabeca mais perto.", 34)
+	hint("Invoca o RF WeaponManager.RF.EatHeads o mais rapido que o lock deixa (o mesmo do E / botao EatHeads). O server decide se come a cabeca mais perto.", 40)
 
 	local status = new("TextLabel", {
 		Parent           = PageStick,
